@@ -7,8 +7,75 @@ mod wmi_ctrl;
 
 use battery::{BatteryController, BatteryState, ChargeMode};
 use eframe::egui;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use wmi_ctrl::{AwccController, ThermalMode};
+
+enum BatteryCmd {
+    SetMode(ChargeMode),
+    SetThresholds(i32, i32),
+}
+
+enum BatteryMsg {
+    State(Result<BatteryState, String>),
+    Mode {
+        mode: ChargeMode,
+        result: Result<(), String>,
+    },
+    Thresholds {
+        start: i32,
+        stop: i32,
+        result: Result<(), String>,
+    },
+}
+
+/// Battery WMI reads take ~4.7 s on G16 7630. Keep them off the UI thread:
+/// the window appears immediately, the battery card shows a loading state,
+/// and controls are serialized through one worker.
+fn spawn_battery_worker(ctx: egui::Context) -> (mpsc::Sender<BatteryCmd>, mpsc::Receiver<BatteryMsg>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<BatteryCmd>();
+    let (evt_tx, evt_rx) = mpsc::channel::<BatteryMsg>();
+    std::thread::spawn(move || {
+        let ctrl = match BatteryController::new() {
+            Ok(b) => {
+                let res = b.read();
+                let _ = evt_tx.send(BatteryMsg::State(res));
+                ctx.request_repaint();
+                Some(b)
+            }
+            Err(e) => {
+                let _ = evt_tx.send(BatteryMsg::State(Err(e)));
+                ctx.request_repaint();
+                None
+            }
+        };
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                BatteryCmd::SetMode(mode) => {
+                    let result = match &ctrl {
+                        Some(b) => b.set_mode(mode.clone()),
+                        None => Err("电池接口不可用".to_string()),
+                    };
+                    let _ = evt_tx.send(BatteryMsg::Mode { mode, result });
+                    ctx.request_repaint();
+                }
+                BatteryCmd::SetThresholds(start, stop) => {
+                    let result = match &ctrl {
+                        Some(b) => b.set_thresholds(start, stop),
+                        None => Err("电池接口不可用".to_string()),
+                    };
+                    let _ = evt_tx.send(BatteryMsg::Thresholds {
+                        start,
+                        stop,
+                        result,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        }
+    });
+    (cmd_tx, evt_rx)
+}
 
 struct FanApp {
     ctrl: Option<AwccController>,
@@ -24,13 +91,14 @@ struct FanApp {
     selected_mode: ThermalMode,
     mode_status: Option<String>,
     fan_speeds: Vec<u32>,
-    // Battery charge threshold (separate WMI namespace, read on demand)
-    battery: Option<BatteryController>,
+    // Battery charge threshold (own worker; initial read takes ~4.7 s)
     battery_state: Option<BatteryState>,
     battery_error: Option<String>,
+    battery_loading: bool,
+    battery_tx: mpsc::Sender<BatteryCmd>,
+    battery_rx: mpsc::Receiver<BatteryMsg>,
     batt_start: Option<i32>,
     batt_stop: Option<i32>,
-    batt_status: Option<String>,
     // C-console additions
     dark_mode: bool,
     cpu_history: Vec<(f64, f32)>, // (unix_ms, temp)
@@ -39,6 +107,7 @@ struct FanApp {
     curve_dirty: bool,
     charge_now: Option<u32>,
     last_sample: std::time::Instant,
+    viewport_h: f32,
 }
 
 fn now_ms() -> f64 {
@@ -65,6 +134,9 @@ const CHART_LABEL_W: f32 = 24.0;
 const CHART_VALUE_W: f32 = 36.0;
 /// Content min-height for both bottom-row cards (right card natural height).
 const BOTTOM_CARD_MIN_H: f32 = 114.0;
+/// Window heights: compact normal view, taller view while the curve editor is open.
+const NORMAL_H: f32 = 372.0;
+const CUSTOM_H: f32 = 464.0;
 
 fn fan_slider_width(available_after_gauge: f32, gap: f32) -> f32 {
     (available_after_gauge - RESET_BTN_W - gap).max(40.0)
@@ -75,20 +147,14 @@ fn temp_chart_width(available: f32, gap: f32) -> f32 {
 }
 
 impl FanApp {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         let (ctrl, init_error) = match AwccController::new() {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         };
-        // Never fabricate threshold values — show "—" if the read fails.
-        let (battery, battery_state, battery_error, batt_start, batt_stop) =
-            match BatteryController::new() {
-                Ok(b) => match b.read() {
-                    Ok(s) => (Some(b), Some(s.clone()), None, Some(s.start), Some(s.stop)),
-                    Err(e) => (Some(b), None, Some(e), None, None),
-                },
-                Err(e) => (None, None, Some(e), None, None),
-            };
+        // Battery read is ~4.7 s on this machine: do it on a worker thread so the
+        // window paints immediately. Never fabricate thresholds while loading.
+        let (battery_tx, battery_rx) = spawn_battery_worker(ctx);
         let mut app = FanApp {
             ctrl,
             init_error,
@@ -101,12 +167,13 @@ impl FanApp {
             selected_mode: ThermalMode::Balanced,
             mode_status: None,
             fan_speeds: Vec::new(),
-            battery,
-            battery_state,
-            battery_error,
-            batt_start,
-            batt_stop,
-            batt_status: None,
+            battery_state: None,
+            battery_error: None,
+            battery_loading: true,
+            battery_tx,
+            battery_rx,
+            batt_start: None,
+            batt_stop: None,
             dark_mode: true,
             cpu_history: Vec::new(),
             gpu_history: Vec::new(),
@@ -114,6 +181,7 @@ impl FanApp {
             curve_dirty: false,
             charge_now: None,
             last_sample: Instant::now(),
+            viewport_h: NORMAL_H,
         };
         // Show the ACTUAL current power mode on startup instead of always Balanced.
         if let Some(ctrl) = &app.ctrl {
@@ -181,8 +249,72 @@ impl FanApp {
 
 impl eframe::App for FanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() >= Duration::from_secs(2) {
+        // Drain battery worker events (non-blocking).
+        while let Ok(msg) = self.battery_rx.try_recv() {
+            match msg {
+                BatteryMsg::State(Ok(s)) => {
+                    self.batt_start = Some(s.start);
+                    self.batt_stop = Some(s.stop);
+                    self.battery_state = Some(s);
+                    self.battery_error = None;
+                    self.battery_loading = false;
+                }
+                BatteryMsg::State(Err(e)) => {
+                    self.battery_error = Some(e);
+                    self.battery_loading = false;
+                }
+                BatteryMsg::Mode { mode, result } => match result {
+                    Ok(()) => {
+                        if let Some(s) = &mut self.battery_state {
+                            s.mode = mode.clone();
+                        }
+                        self.mode_status = Some(format!("已切换到 {}", mode.label()));
+                    }
+                    Err(e) => self.mode_status = Some(format!("切换失败: {e}")),
+                },
+                BatteryMsg::Thresholds { start, stop, result } => match result {
+                    Ok(()) => {
+                        if let Some(s) = &mut self.battery_state {
+                            s.mode = ChargeMode::Custom;
+                            s.start = start;
+                            s.stop = stop;
+                        }
+                        self.mode_status = Some(format!("已设置 {start}-{stop}%"));
+                    }
+                    Err(e) => self.mode_status = Some(format!("设置失败: {e}")),
+                },
+            }
+        }
+        // Don't run the 2-second WMI refresh while the user is dragging a slider:
+        // those calls take ~100 ms and would make the grip lag behind the pointer.
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if !pointer_down && self.last_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh();
+        }
+        // Grow the fixed window only while the custom curve editor is visible.
+        let want_h = if self.selected_mode == ThermalMode::Custom {
+            CUSTOM_H
+        } else {
+            NORMAL_H
+        };
+        if (want_h - self.viewport_h).abs() > 0.5 {
+            let old = self.viewport_h;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                600.0,
+                old.min(want_h),
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                600.0,
+                old.max(want_h),
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(600.0, want_h)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                600.0, want_h,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                600.0, want_h,
+            )));
+            self.viewport_h = want_h;
         }
         let pal = if self.dark_mode {
             theme::dark()
@@ -212,6 +344,16 @@ impl eframe::App for FanApp {
                             theme::light()
                         };
                         theme::apply(ctx, p);
+                    }
+                    if let Some(status) = &self.mode_status {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(status.clone())
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
+                        );
                     }
                 });
             });
@@ -372,7 +514,10 @@ impl eframe::App for FanApp {
                         if dirty {
                             self.curve_dirty = true;
                         }
-                        if self.curve_dirty && ui.button("保存曲线").clicked() {
+                        if ui
+                            .add_enabled(self.curve_dirty, egui::Button::new("保存曲线"))
+                            .clicked()
+                        {
                             self.curve_dirty = false;
                             self.mode_status = Some("自定义曲线已保存".into());
                         }
@@ -389,21 +534,12 @@ impl eframe::App for FanApp {
                         let start = self.batt_start.unwrap_or(50);
                         let stop = self.batt_stop.unwrap_or(80);
                         let w = ui.available_width();
-                        let (ns, ne, changed) =
+                        let (ns, ne, commit) =
                             widgets::charge_scale(ui, w, start, stop, self.charge_now, pal);
                         self.batt_start = Some(ns);
                         self.batt_stop = Some(ne);
-                        if changed {
-                            if let Some(b) = &self.battery {
-                                match b.set_thresholds(ns, ne) {
-                                    Ok(()) => {
-                                        self.batt_status = Some(format!("已设置 {ns}-{ne}%"));
-                                    }
-                                    Err(e) => {
-                                        self.batt_status = Some(format!("设置失败: {e}"));
-                                    }
-                                }
-                            }
+                        if commit {
+                            let _ = self.battery_tx.send(BatteryCmd::SetThresholds(ns, ne));
                         }
                         ui.add_space(6.0);
                         let labels: Vec<&str> =
@@ -412,29 +548,15 @@ impl eframe::App for FanApp {
                             chargemode_index(self.battery_state.as_ref().map(|s| s.mode.clone()));
                         if let Some(idx) = widgets::mode_buttons(ui, &labels, cur, pal) {
                             let mode = ChargeMode::from_str(ChargeMode::all()[idx]);
-                            if let Some(b) = &self.battery {
-                                match b.set_mode(mode.clone()) {
-                                    Ok(()) => {
-                                        if let Ok(s) = b.read() {
-                                            self.battery_state = Some(s);
-                                        }
-                                        self.batt_status =
-                                            Some(format!("已切换到 {}", mode.label()));
-                                    }
-                                    Err(e) => {
-                                        self.batt_status = Some(format!("切换失败: {e}"));
-                                    }
-                                }
-                            }
+                            let _ = self.battery_tx.send(BatteryCmd::SetMode(mode));
                         }
+                    } else if self.battery_loading {
+                        ui.add_space(8.0);
+                        theme::muted(ui, "正在读取电池阈值…", pal);
                     }
                 });
             });
 
-            if let Some(status) = &self.mode_status {
-                ui.add_space(4.0);
-                theme::muted(ui, status.clone(), pal);
-            }
         });
 
         ctx.request_repaint_after(Duration::from_secs(2));
@@ -497,9 +619,9 @@ fn install_chinese_font(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([600.0, 372.0])
-            .with_min_inner_size([600.0, 372.0])
-            .with_max_inner_size([600.0, 372.0])
+            .with_inner_size([600.0, NORMAL_H])
+            .with_min_inner_size([600.0, NORMAL_H])
+            .with_max_inner_size([600.0, NORMAL_H])
             .with_resizable(false)
             .with_title("风扇与电池控制"),
         ..Default::default()
@@ -510,7 +632,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             install_chinese_font(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, theme::dark());
-            Ok(Box::new(FanApp::new()))
+            Ok(Box::new(FanApp::new(cc.egui_ctx.clone())))
         }),
     )
 }
@@ -628,6 +750,176 @@ mod layout_tests {
             (372.0 - bottom - 8.0).abs() < 0.5,
             "bottom margin wrong: {bottom}"
         );
+    }
+
+    #[test]
+    fn probe_custom_height() {
+        let ctx = egui::Context::default();
+        install_chinese_font(&ctx);
+        theme::apply(&ctx, theme::dark());
+        let pal = theme::dark();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, CUSTOM_H))),
+            ..Default::default()
+        };
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new("风扇与电池控制").font(egui::FontId::proportional(19.0)).strong()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.button("暗色"); });
+                });
+                ui.add_space(4.0);
+                let t = now_ms();
+                let hist = vec![(t - 60_000.0, 55.0f32), (t, 55.0)];
+                ui.columns(2, |cols| {
+                    theme::card_frame(pal).show(&mut cols[0], |ui| {
+                        fill_card_width(ui);
+                        theme::section_heading(ui, "风扇", pal);
+                        for i in 0..2 {
+                            if i > 0 { ui.separator(); }
+                            let color = if i == 1 { pal.gpu } else { pal.accent };
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                widgets::fan_gauge(ui, 56.0, Some(2100), color, pal);
+                                let gap = ui.spacing().item_spacing.x;
+                                let slider_w = fan_slider_width(ui.available_width(), gap);
+                                ui.vertical(|ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(egui::RichText::new("0%").font(egui::FontId::proportional(11.0)).color(color)));
+                                    widgets::fan_grip_slider(ui, slider_w, 0, color, pal);
+                                });
+                                ui.add_sized([RESET_BTN_W, 26.0], egui::Button::new("还原"));
+                            });
+                        }
+                    });
+                    theme::card_frame(pal).show(&mut cols[1], |ui| {
+                        fill_card_width(ui);
+                        theme::section_heading(ui, "温度", pal);
+                        let gap = ui.spacing().item_spacing.x;
+                        let w = temp_chart_width(ui.available_width(), gap);
+                        for (i, (label, color)) in [("CPU", pal.accent), ("GPU", pal.gpu)].iter().enumerate() {
+                            if i > 0 { ui.separator(); }
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                ui.add_sized([CHART_LABEL_W, 16.0], egui::Label::new(egui::RichText::new(*label).font(egui::FontId::proportional(9.0)).color(pal.faint)));
+                                widgets::temp_chart(ui, w, 46.0, &hist, *color, pal);
+                                ui.add_sized([CHART_VALUE_W, 16.0], egui::Label::new(egui::RichText::new("55°").font(egui::FontId::proportional(12.0)).color(*color).strong()));
+                            });
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                let mut points = vec![(30.0f32, 30.0f32), (50.0, 55.0), (70.0, 85.0), (90.0, 100.0)];
+                let mut got = egui::Rect::NOTHING;
+                ui.columns(2, |cols| {
+                    let l = theme::card_frame(pal).show(&mut cols[0], |ui| {
+                        fill_card_width(ui);
+                        ui.set_min_height(BOTTOM_CARD_MIN_H);
+                        theme::section_heading(ui, "电源模式", pal);
+                        widgets::mode_buttons(ui, &["静音","均衡","性能","G 模式","自定义"], 4, pal);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        let w = ui.available_width();
+                        widgets::curve_editor(ui, w, 110.0, &mut points, pal);
+                        ui.add_sized([64.0, 24.0], egui::Button::new("保存曲线"));
+                    }).response.rect;
+                    theme::card_frame(pal).show(&mut cols[1], |ui| {
+                        fill_card_width(ui);
+                        ui.set_min_height(BOTTOM_CARD_MIN_H);
+                        theme::section_heading(ui, "电池阈值", pal);
+                        let w = ui.available_width();
+                        widgets::charge_scale(ui, w, 50, 57, Some(79), pal);
+                        ui.add_space(6.0);
+                        widgets::mode_buttons(ui, &["自适应","标准","快充","插电","自定义"], 4, pal);
+                    });
+                    got = l;
+                });
+                ui.add_space(4.0);
+                theme::muted(ui, "已切换到 自定义", pal);
+                rect.set(got);
+            });
+        });
+        let bottom = rect.get().bottom();
+        println!("custom left card: {:?} bottom={}", rect.get(), bottom);
+        assert!(
+            CUSTOM_H - bottom >= 8.0,
+            "custom card overflows the custom window: bottom={bottom}, window={CUSTOM_H}"
+        );
+    }
+
+    #[test]
+    fn charge_scale_follows_drag_and_commits_on_release() {
+        let ctx = egui::Context::default();
+        install_chinese_font(&ctx);
+        theme::apply(&ctx, theme::dark());
+        let pal = theme::dark();
+        let (mut start, mut stop) = (50, 80);
+        let rect_cell = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut log: Vec<(i32, i32, bool)> = Vec::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+
+        let mut step = |events: Vec<egui::Event>, start: i32, stop: i32, log: &mut Vec<(i32, i32, bool)>| {
+            let res = std::cell::Cell::new((start, stop, false));
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(260.0, 54.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                let (s, e, c) = widgets::charge_scale(ui, 260.0, start, stop, Some(79), pal);
+                                res.set((s, e, c));
+                            },
+                        )
+                        .response
+                        .rect;
+                    rect_cell.set(r);
+                });
+            });
+            let v = res.get();
+            log.push(v);
+            v
+        };
+
+        let _ = step(vec![], start, stop, &mut log);
+        let r = rect_cell.get();
+        // track spans rect x+4 .. rect x+256; start at 50% => x+130
+        let sx = r.min.x + 4.0 + (r.width() - 8.0) * 0.5;
+        let y = r.min.y + 22.0;
+        let press = egui::Event::PointerButton {
+            pos: egui::pos2(sx, y),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (s, e, _) = step(vec![egui::Event::PointerMoved(egui::pos2(sx, y)), press], start, stop, &mut log);
+        (start, stop) = (s, e);
+        let (s, e, _) = step(
+            vec![egui::Event::PointerMoved(egui::pos2(sx + 40.0, y))],
+            start,
+            stop,
+            &mut log,
+        );
+        (start, stop) = (s, e);
+        let drag_state = (s, e);
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(sx + 40.0, y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let commit = step(vec![release], start, stop, &mut log);
+        println!("charge_scale log: {:?} rect={:?} sx={} sy={}", log, r, sx, y);
+        assert!(drag_state.0 > 50, "drag did not move start: {drag_state:?}");
+        assert!(!log[2].2, "must not commit while still dragging");
+        assert!(commit.2, "release should commit: {commit:?}");
+        assert_eq!(commit.0, drag_state.0, "commit value differs from last drag value");
     }
 
     /// Headless layout probe: verifies both columns get identical card widths

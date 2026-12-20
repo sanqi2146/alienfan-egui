@@ -142,12 +142,12 @@ impl BatteryController {
     pub fn read(&self) -> Result<BatteryState, String> {
         let enums: Vec<EnumAttr> = self
             .con
-            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute")
+            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute WHERE AttributeName = 'PrimaryBattChargeCfg'")
             .map_err(|e| format!("读取枚举属性失败: {e}"))?;
         let ints: Vec<IntAttr> = self
             .con
             .raw_query(
-                "SELECT AttributeName, CurrentValue, LowerBound, UpperBound FROM IntegerAttribute",
+                "SELECT AttributeName, CurrentValue, LowerBound, UpperBound FROM IntegerAttribute WHERE AttributeName = 'CustomChargeStart' OR AttributeName = 'CustomChargeStop'",
             )
             .map_err(|e| format!("读取整数属性失败: {e}"))?;
 
@@ -208,15 +208,15 @@ impl BatteryController {
 
     /// Read current battery charge level from root\CIMV2 Win32_Battery.
     pub fn read_charge_percent() -> Option<u32> {
-        #[derive(Deserialize, Debug)]
-        #[serde(rename = "Win32_Battery")]
-        struct Batt {
-            #[serde(rename = "EstimatedChargeRemaining")]
-            pct: u32,
+        // Plain Win32 call: no COM/WMI connection per refresh (was ~20 ms).
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut st = SYSTEM_POWER_STATUS::default();
+        unsafe { GetSystemPowerStatus(&mut st).ok()? };
+        if st.BatteryLifePercent <= 100 {
+            Some(st.BatteryLifePercent as u32)
+        } else {
+            None
         }
-        let con = WMIConnection::with_namespace_path("root\\CIMV2").ok()?;
-        let list: Vec<Batt> = con.query().ok()?;
-        list.first().map(|b| b.pct)
     }
 
     /// Set custom charge thresholds. Rules verified on G16 7630:

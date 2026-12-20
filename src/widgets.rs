@@ -313,23 +313,64 @@ pub fn charge_scale(
         FontId::proportional(9.0),
         p.warn,
     );
-    // drag
+    // Drag: lock the grip on press, keep the grab offset so it feels 1:1 with
+    // the pointer, update locally every frame, and report `commit` only on
+    // release (WMI writes happen off the UI thread and are not per-frame).
+    let drag_id = ui.make_persistent_id("charge_scale_drag");
     let mut ns = start;
     let mut ne = stop;
-    let mut changed = false;
+    let mut commit = false;
+    if resp.drag_started() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            // drag_started fires only after the pointer has moved a little, so
+            // pick the grip from the press origin, not the current position.
+            let origin = ui
+                .input(|i| i.pointer.press_origin())
+                .unwrap_or(pos);
+            let v = (origin.x - track.min.x) / track.width() * 100.0;
+            let which: u8 = if (v - start as f32).abs() <= (v - stop as f32).abs() {
+                0
+            } else {
+                1
+            };
+            let cur_x = if which == 0 { x_at(start) } else { x_at(stop) };
+            let delta = origin.x - cur_x;
+            // Grabbing the grip keeps the offset; clicking the track jumps it there.
+            let offset = if delta.abs() <= 10.0 { delta } else { 0.0 };
+            ui.data_mut(|d| d.insert_temp(drag_id, (which, offset, false)));
+        }
+    }
     if resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let v = ((pos.x - track.min.x) / track.width() * 100.0).round() as i32;
-            // nearest grip
-            if (v - start).abs() <= (v - stop).abs() {
+            let mut st = ui
+                .data_mut(|d| d.get_temp::<(u8, f32, bool)>(drag_id))
+                .unwrap_or_else(|| {
+                    let v = (pos.x - track.min.x) / track.width() * 100.0;
+                    let which: u8 = if (v - start as f32).abs() <= (v - stop as f32).abs() {
+                        0
+                    } else {
+                        1
+                    };
+                    let cur_x = if which == 0 { x_at(start) } else { x_at(stop) };
+                    (which, pos.x - cur_x, false)
+                });
+            let v = ((pos.x - st.1 - track.min.x) / track.width() * 100.0).round() as i32;
+            if st.0 == 0 {
                 ns = v.clamp(50, (stop - 5).min(95));
             } else {
                 ne = v.clamp((start + 5).max(55), 100);
             }
-            changed = ns != start || ne != stop;
+            if ns != start || ne != stop {
+                st.2 = true;
+            }
+            ui.data_mut(|d| d.insert_temp(drag_id, st));
         }
     }
-    (ns, ne, changed)
+    if resp.drag_stopped() {
+        let st = ui.data_mut(|d| d.remove_temp::<(u8, f32, bool)>(drag_id));
+        commit = st.map(|s| s.2).unwrap_or(false);
+    }
+    (ns, ne, commit)
 }
 
 /// Segmented mode buttons; returns picked index.
