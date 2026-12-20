@@ -62,8 +62,8 @@ struct EnumAttr {
     name: String,
     #[serde(rename = "CurrentValue")]
     current: String,
-    #[serde(rename = "PossibleValue")]
-    possible: Option<String>,
+    // PossibleValue is a WMI string ARRAY (sequence), not a scalar string.
+    // We don't need it — ChargeMode::all() covers the known modes.
 }
 
 #[derive(Deserialize, Debug)]
@@ -139,9 +139,7 @@ impl BatteryController {
     pub fn read(&self) -> Result<BatteryState, String> {
         let enums: Vec<EnumAttr> = self
             .con
-            .raw_query(
-                "SELECT AttributeName, CurrentValue, PossibleValue FROM EnumerationAttribute",
-            )
+            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute")
             .map_err(|e| format!("读取枚举属性失败: {e}"))?;
         let ints: Vec<IntAttr> = self
             .con
@@ -163,13 +161,8 @@ impl BatteryController {
             .find(|a| a.name == "CustomChargeStop")
             .ok_or("未找到 CustomChargeStop")?;
 
-        let possible = mode_attr
-            .possible
-            .as_deref()
-            .unwrap_or("")
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
+        // Known modes from Dell firmware (verified on G16 7630).
+        let possible: Vec<String> = ChargeMode::all().iter().map(|s| s.to_string()).collect();
 
         Ok(BatteryState {
             mode: ChargeMode::from_str(&mode_attr.current),
