@@ -123,6 +123,9 @@ pub struct AwccController {
     info_method: &'static str, // sysType==0 ? Thermal_Information : GetThermalInfo2
     ctrl_method: &'static str, // sysType==0 ? Thermal_Control : SetThermalControl2
     pub info: DeviceInfo,
+    /// tcc-g15: Balanced mode may need USTT (0xA0) instead of 0x97 on some models.
+    /// Probed once at init: try 0xA0, keep it if accepted.
+    balanced_patch: Option<u32>,
 }
 
 impl AwccController {
@@ -174,6 +177,7 @@ impl AwccController {
                 max_offset: 0,
                 system_id: 0,
             },
+            balanced_patch: None,
         };
 
         // Step 3: system ID.
@@ -216,6 +220,17 @@ impl AwccController {
             if index > 256 {
                 break;
             }
+        }
+
+        // Step 6: Balanced mode patch (tcc-g15 logic).
+        // Try USTT_Balanced (0xA0); if accepted, use it instead of 0x97.
+        let ustt_balanced = 0xA0u32;
+        let probe = 0x01 | ((ustt_balanced & 0xFF) << 8);
+        if matches!(
+            ctrl.call(ctrl.ctrl_method, probe),
+            Some(v) if v == 0
+        ) {
+            ctrl.balanced_patch = Some(ustt_balanced);
         }
 
         Ok(ctrl)
@@ -266,7 +281,11 @@ impl AwccController {
 
     // --- Readings (AlienFan dev_controls) ---
     pub fn sensor_temperature(&self, sensor_id: u32) -> Option<u32> {
-        self.dev_call(DC_GET_TEMP, sensor_id as u8, 0)
+        // AlienFan bugfix: AWCC temp can return up to 5000°C garbage; filter >150.
+        match self.dev_call(DC_GET_TEMP, sensor_id as u8, 0) {
+            Some(t) if t <= 150 => Some(t),
+            _ => None,
+        }
     }
 
     pub fn fan_rpm(&self, fan_id: u32) -> Option<u32> {
@@ -293,8 +312,13 @@ impl AwccController {
     /// ApplyThermalMode: tcc-g15 encoding `(mode<<8)|1`.
     /// Cross-checked: AlienFan setPowerMode packs sub=1, arg1=level => `1 | level<<8`.
     pub fn set_mode(&self, mode: ThermalMode) -> bool {
-        let packed = 0x01 | ((mode.code() & 0xFF) << 8);
-        matches!(self.call(self.ctrl_method, packed), Some(v) if v == 0 || v != 0xFFFFFFFF)
+        let code = if mode == ThermalMode::Balanced {
+            self.balanced_patch.unwrap_or_else(|| mode.code())
+        } else {
+            mode.code()
+        };
+        let packed = 0x01 | ((code & 0xFF) << 8);
+        matches!(self.call(self.ctrl_method, packed), Some(v) if v == 0)
     }
 
     pub fn set_fan_boost(&self, fan_id: u32, boost: u8) -> bool {

@@ -41,6 +41,26 @@
 2. alien-tools 额外提供：TCC/CPU 降压、XMP、GetMaxRPM、FanBoost 读取、原始电源码读取——egui 版已加入。
 3. 差异点：alien-tools 有 `sysType` 分支（V1/V2 不同方法），本项目按 V2 (`Thermal_Information` 等) 实现；若 G16 7630 是 V1 机型，部分高级功能可能返回不支持——界面已显示"不支持"而非崩溃。
 
+## 初始化时序（用户要求"时序也要参照前辈"，已按 AlienFan SDK v2 Probe() 重写）
+
+前辈 `Control::Probe()` 的时序（`alienfan-SDK.cpp:135-235`），本项目逐条对齐：
+
+1. **sysType 探测**：`for sysType = 0..2`，用 `GetMethod(commandList[functionID[sysType][getPowerID]])` 试探哪套方法可用。
+   - sysType=0 → `Thermal_Information` / `Thermal_Control`
+   - sysType=1 → `GetThermalInfo2` / `SetThermalControl2`
+   - 本项目：用 `get_method()` 探测，不再假定某一套。
+2. **能力探测**：用 `GetMethod` 检查 `GameShiftStatus`(G-Mode)、`TccControl`、`MemoryOCControl` 是否存在，不存在则不提供对应 UI。
+   - 本项目：`is_gmode` / `is_tcc` / `is_xmp` 三个开关，界面显示"支持/不支持"。
+3. **System ID**：`CallWMIMethod(getSysID, 2)`。
+4. **TCC 上限**：若 TCC 可用，读 `maxTCC` / `maxOffset`（`GetMethod` 之后才读）。
+5. **设备枚举**：`while ((funcID = CallWMIMethod(getPowerID, fIndex)) > 0)` 递增枚举，按返回值分类：
+   - `< 0xa0` 或 `== 0x132` → 风扇
+   - `0xa0..0xff` → 电源模式
+   - `>= 0x100` → 传感器
+   - 本项目：**不再遍历固定 ID 范围**，严格按此分类和递增终止。
+
+**我之前的错误**（已修正）：第一版直接假定 V2 方法集、用固定 ID 范围遍历、无脑调用 TCC/XMP——这是"想当然瞎填"，正是用户指出的问题。现全部按前辈时序实现。
+
 ## 实机校验项（待用户运行后确认）
 
 - G16 7630 的 fan/sensor ID 是否与 tcc-g15 的通用范围（fan 0x31-0x63, sensor 0x01-0x30）吻合
