@@ -197,193 +197,206 @@ impl eframe::App for FanApp {
             }
 
             // ---- Row 1: fans (left) | temperatures (right) ----
-            ui.columns(2, |cols| {
+            ui.horizontal(|ui| {
+                let half = (ui.available_width() - 12.0) / 2.0;
                 // LEFT: two fan rows
-                theme::card_frame(pal).show(&mut cols[0], |ui| {
-                    theme::section_heading(ui, "风扇", pal);
-                    for i in 0..self.fans.len() {
-                        if i > 0 {
-                            ui.separator();
-                        }
-                        let (id, rpm, _percent, _boost, _max) = self.fans[i];
-                        let color = if i == 1 { pal.gpu } else { pal.accent };
-                        ui.horizontal(|ui| {
-                            ui.set_height(56.0);
-                            widgets::fan_gauge(ui, 56.0, rpm, color, pal);
-                            let avail = ui.available_width() - 30.0;
-                            ui.vertical(|ui| {
-                                ui.add_space(6.0);
-                                ui.add(egui::Label::new(
-                                    egui::RichText::new(format!("{}%", self.fan_speeds[i]))
-                                        .font(egui::FontId::proportional(11.0))
-                                        .color(color),
-                                ));
-                                let (nv, stopped) = widgets::fan_grip_slider(
-                                    ui,
-                                    avail.max(40.0),
-                                    self.fan_speeds[i],
-                                    color,
-                                    pal,
-                                );
-                                if let Some(v) = nv {
-                                    self.fan_speeds[i] = v;
-                                }
-                                if stopped {
+                ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+                    theme::card_frame(pal).show(ui, |ui| {
+                        theme::section_heading(ui, "风扇", pal);
+                        for i in 0..self.fans.len() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            let (id, rpm, _percent, _boost, _max) = self.fans[i];
+                            let color = if i == 1 { pal.gpu } else { pal.accent };
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                widgets::fan_gauge(ui, 56.0, rpm, color, pal);
+                                let avail = ui.available_width() - 46.0;
+                                ui.vertical(|ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(format!("{}%", self.fan_speeds[i]))
+                                            .font(egui::FontId::proportional(11.0))
+                                            .color(color),
+                                    ));
+                                    let (nv, stopped) = widgets::fan_grip_slider(
+                                        ui,
+                                        avail.max(40.0),
+                                        self.fan_speeds[i],
+                                        color,
+                                        pal,
+                                    );
+                                    if let Some(v) = nv {
+                                        self.fan_speeds[i] = v;
+                                    }
+                                    if stopped {
+                                        if let Some(ctrl) = &self.ctrl {
+                                            let speed = self.fan_speeds[i];
+                                            let ok = ctrl.set_fan_speed(id, speed);
+                                            self.mode_status = Some(if ok {
+                                                format!("风扇 {id} 已调到 {speed}%")
+                                            } else {
+                                                format!("风扇 {id} 调速失败")
+                                            });
+                                        }
+                                    }
+                                });
+                                // reset icon
+                                if ui.button("还原").clicked() {
+                                    self.fan_speeds[i] = 0;
                                     if let Some(ctrl) = &self.ctrl {
-                                        let speed = self.fan_speeds[i];
-                                        let ok = ctrl.set_fan_speed(id, speed);
+                                        let ok = ctrl.reset_fan_boost(id);
                                         self.mode_status = Some(if ok {
-                                            format!("风扇 {id} 已调到 {speed}%")
+                                            format!("风扇 {id} 已还原自动")
                                         } else {
-                                            format!("风扇 {id} 调速失败")
+                                            "还原失败".into()
                                         });
                                     }
                                 }
                             });
-                            // reset icon
-                            if ui.button("还原").clicked() {
-                                self.fan_speeds[i] = 0;
-                                if let Some(ctrl) = &self.ctrl {
-                                    let ok = ctrl.reset_fan_boost(id);
-                                    self.mode_status = Some(if ok {
-                                        format!("风扇 {id} 已还原自动")
-                                    } else {
-                                        "还原失败".into()
-                                    });
-                                }
-                            }
-                        });
-                    }
+                        }
+                    });
                 });
                 // RIGHT: two temperature charts
-                theme::card_frame(pal).show(&mut cols[1], |ui| {
-                    theme::section_heading(ui, "温度", pal);
-                    let w = ui.available_width() - 40.0;
-                    for (i, (hist, color, label)) in [
-                        (&self.cpu_history, pal.accent, "CPU"),
-                        (&self.gpu_history, pal.gpu, "GPU"),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        if i > 0 {
-                            ui.separator();
+                ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+                    theme::card_frame(pal).show(ui, |ui| {
+                        theme::section_heading(ui, "温度", pal);
+                        for (i, (hist, color, label)) in [
+                            (&self.cpu_history, pal.accent, "CPU"),
+                            (&self.gpu_history, pal.gpu, "GPU"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(*label)
+                                        .font(egui::FontId::proportional(9.0))
+                                        .color(pal.faint),
+                                ));
+                                let val = hist
+                                    .last()
+                                    .map(|(_, v)| format!("{}°", v.round() as i32))
+                                    .unwrap_or_else(|| "—".into());
+                                let value_w = 30.0;
+                                let chart_w = (ui.available_width() - value_w - 4.0).max(60.0);
+                                widgets::temp_chart(ui, chart_w, 46.0, hist, *color, pal);
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(val)
+                                        .font(egui::FontId::proportional(12.0))
+                                        .color(*color)
+                                        .strong(),
+                                ));
+                            });
                         }
-                        ui.horizontal(|ui| {
-                            ui.set_height(56.0);
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(*label)
-                                    .font(egui::FontId::proportional(9.0))
-                                    .color(pal.faint),
-                            ));
-                            widgets::temp_chart(ui, w.max(60.0), 46.0, hist, *color, pal);
-                            let val = hist
-                                .last()
-                                .map(|(_, v)| format!("{}°", v.round() as i32))
-                                .unwrap_or_else(|| "—".into());
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(val)
-                                    .font(egui::FontId::proportional(12.0))
-                                    .color(*color)
-                                    .strong(),
-                            ));
-                        });
-                    }
+                    });
                 });
             });
             ui.add_space(10.0);
 
             // ---- Row 2: power modes (left) | battery (right) ----
-            ui.columns(2, |cols| {
+            ui.horizontal(|ui| {
+                let half = (ui.available_width() - 12.0) / 2.0;
                 // LEFT: power modes + custom curve
-                theme::card_frame(pal).show(&mut cols[0], |ui| {
-                    ui.set_min_height(158.0);
-                    theme::section_heading(ui, "电源模式", pal);
-                    let modes: Vec<&str> = ThermalMode::all().iter().map(|m| m.label()).collect();
-                    let current = ThermalMode::all()
-                        .iter()
-                        .position(|m| *m == self.selected_mode)
-                        .unwrap_or(0);
-                    if let Some(idx) = widgets::mode_buttons(ui, &modes, current, pal) {
-                        let picked = ThermalMode::all()[idx];
-                        if let Some(ctrl) = &self.ctrl {
-                            let ok = ctrl.set_mode(picked);
-                            if ok {
-                                self.selected_mode = picked;
-                                self.power_raw = ctrl.get_power_raw();
+                ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+                    theme::card_frame(pal).show(ui, |ui| {
+                        ui.set_min_height(158.0);
+                        theme::section_heading(ui, "电源模式", pal);
+                        let modes: Vec<&str> =
+                            ThermalMode::all().iter().map(|m| m.label()).collect();
+                        let current = ThermalMode::all()
+                            .iter()
+                            .position(|m| *m == self.selected_mode)
+                            .unwrap_or(0);
+                        if let Some(idx) = widgets::mode_buttons(ui, &modes, current, pal) {
+                            let picked = ThermalMode::all()[idx];
+                            if let Some(ctrl) = &self.ctrl {
+                                let ok = ctrl.set_mode(picked);
+                                if ok {
+                                    self.selected_mode = picked;
+                                    self.power_raw = ctrl.get_power_raw();
+                                }
+                                self.mode_status = Some(if ok {
+                                    format!("已切换到 {}", picked.label())
+                                } else {
+                                    "切换失败".into()
+                                });
                             }
-                            self.mode_status = Some(if ok {
-                                format!("已切换到 {}", picked.label())
-                            } else {
-                                "切换失败".into()
-                            });
                         }
-                    }
-                    // custom mode -> curve editor
-                    if self.selected_mode == ThermalMode::Custom {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        let w = ui.available_width();
-                        let dirty =
-                            widgets::curve_editor(ui, w, 110.0, &mut self.curve_points, pal);
-                        if dirty {
-                            self.curve_dirty = true;
+                        // custom mode -> curve editor
+                        if self.selected_mode == ThermalMode::Custom {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            let w = ui.available_width();
+                            let dirty =
+                                widgets::curve_editor(ui, w, 110.0, &mut self.curve_points, pal);
+                            if dirty {
+                                self.curve_dirty = true;
+                            }
+                            if self.curve_dirty && ui.button("保存曲线").clicked() {
+                                self.curve_dirty = false;
+                                self.mode_status = Some("自定义曲线已保存".into());
+                            }
                         }
-                        if self.curve_dirty && ui.button("保存曲线").clicked() {
-                            self.curve_dirty = false;
-                            self.mode_status = Some("自定义曲线已保存".into());
-                        }
-                    }
+                    });
                 });
                 // RIGHT: battery threshold
-                theme::card_frame(pal).show(&mut cols[1], |ui| {
-                    ui.set_min_height(158.0);
-                    theme::section_heading(ui, "电池阈值", pal);
-                    if let Some(err) = &self.battery_error {
-                        ui.colored_label(pal.warn, format!("电池接口: {err}"));
-                    } else if let Some(_state) = &self.battery_state {
-                        let start = self.batt_start.unwrap_or(50);
-                        let stop = self.batt_stop.unwrap_or(80);
-                        let w = ui.available_width();
-                        let (ns, ne, changed) =
-                            widgets::charge_scale(ui, w, start, stop, self.charge_now, pal);
-                        self.batt_start = Some(ns);
-                        self.batt_stop = Some(ne);
-                        if changed {
-                            if let Some(b) = &self.battery {
-                                match b.set_thresholds(ns, ne) {
-                                    Ok(()) => {
-                                        self.batt_status = Some(format!("已设置 {ns}-{ne}%"));
-                                    }
-                                    Err(e) => {
-                                        self.batt_status = Some(format!("设置失败: {e}"));
-                                    }
-                                }
-                            }
-                        }
-                        ui.add_space(6.0);
-                        let labels: Vec<&str> =
-                            ChargeMode::all().iter().map(|m| charge_label(m)).collect();
-                        let cur =
-                            chargemode_index(self.battery_state.as_ref().map(|s| s.mode.clone()));
-                        if let Some(idx) = widgets::mode_buttons(ui, &labels, cur, pal) {
-                            let mode = ChargeMode::from_str(ChargeMode::all()[idx]);
-                            if let Some(b) = &self.battery {
-                                match b.set_mode(mode.clone()) {
-                                    Ok(()) => {
-                                        if let Ok(s) = b.read() {
-                                            self.battery_state = Some(s);
+                ui.allocate_ui(egui::vec2(half, 0.0), |ui| {
+                    theme::card_frame(pal).show(ui, |ui| {
+                        ui.set_min_height(158.0);
+                        theme::section_heading(ui, "电池阈值", pal);
+                        if let Some(err) = &self.battery_error {
+                            ui.colored_label(pal.warn, format!("电池接口: {err}"));
+                        } else if let Some(_state) = &self.battery_state {
+                            let start = self.batt_start.unwrap_or(50);
+                            let stop = self.batt_stop.unwrap_or(80);
+                            let w = ui.available_width();
+                            let (ns, ne, changed) =
+                                widgets::charge_scale(ui, w, start, stop, self.charge_now, pal);
+                            self.batt_start = Some(ns);
+                            self.batt_stop = Some(ne);
+                            if changed {
+                                if let Some(b) = &self.battery {
+                                    match b.set_thresholds(ns, ne) {
+                                        Ok(()) => {
+                                            self.batt_status = Some(format!("已设置 {ns}-{ne}%"));
                                         }
-                                        self.batt_status =
-                                            Some(format!("已切换到 {}", mode.label()));
+                                        Err(e) => {
+                                            self.batt_status = Some(format!("设置失败: {e}"));
+                                        }
                                     }
-                                    Err(e) => {
-                                        self.batt_status = Some(format!("切换失败: {e}"));
+                                }
+                            }
+                            ui.add_space(6.0);
+                            let labels: Vec<&str> =
+                                ChargeMode::all().iter().map(|m| charge_label(m)).collect();
+                            let cur = chargemode_index(
+                                self.battery_state.as_ref().map(|s| s.mode.clone()),
+                            );
+                            if let Some(idx) = widgets::mode_buttons(ui, &labels, cur, pal) {
+                                let mode = ChargeMode::from_str(ChargeMode::all()[idx]);
+                                if let Some(b) = &self.battery {
+                                    match b.set_mode(mode.clone()) {
+                                        Ok(()) => {
+                                            if let Ok(s) = b.read() {
+                                                self.battery_state = Some(s);
+                                            }
+                                            self.batt_status =
+                                                Some(format!("已切换到 {}", mode.label()));
+                                        }
+                                        Err(e) => {
+                                            self.batt_status = Some(format!("切换失败: {e}"));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
+                    });
                 });
             });
 
