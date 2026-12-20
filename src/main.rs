@@ -63,6 +63,8 @@ fn fill_card_width(ui: &mut egui::Ui) {
 const RESET_BTN_W: f32 = 42.0;
 const CHART_LABEL_W: f32 = 24.0;
 const CHART_VALUE_W: f32 = 36.0;
+/// Content min-height for both bottom-row cards (right card natural height).
+const BOTTOM_CARD_MIN_H: f32 = 114.0;
 
 fn fan_slider_width(available_after_gauge: f32, gap: f32) -> f32 {
     (available_after_gauge - RESET_BTN_W - gap).max(40.0)
@@ -338,7 +340,7 @@ impl eframe::App for FanApp {
                 // LEFT: power modes + custom curve
                 theme::card_frame(pal).show(&mut cols[0], |ui| {
                     fill_card_width(ui);
-                    ui.set_min_height(158.0);
+                    ui.set_min_height(BOTTOM_CARD_MIN_H);
                     theme::section_heading(ui, "电源模式", pal);
                     let modes: Vec<&str> = ThermalMode::all().iter().map(|m| m.label()).collect();
                     let current = ThermalMode::all()
@@ -379,7 +381,7 @@ impl eframe::App for FanApp {
                 // RIGHT: battery threshold
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
                     fill_card_width(ui);
-                    ui.set_min_height(158.0);
+                    ui.set_min_height(BOTTOM_CARD_MIN_H);
                     theme::section_heading(ui, "电池阈值", pal);
                     if let Some(err) = &self.battery_error {
                         ui.colored_label(pal.warn, format!("电池接口: {err}"));
@@ -495,9 +497,9 @@ fn install_chinese_font(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([600.0, 430.0])
-            .with_min_inner_size([600.0, 430.0])
-            .with_max_inner_size([600.0, 430.0])
+            .with_inner_size([600.0, 372.0])
+            .with_min_inner_size([600.0, 372.0])
+            .with_max_inner_size([600.0, 372.0])
             .with_resizable(false)
             .with_title("风扇与电池控制"),
         ..Default::default()
@@ -526,15 +528,21 @@ mod layout_tests {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(600.0, 430.0),
+                egui::vec2(600.0, 372.0),
             )),
             ..Default::default()
         };
         let all = std::cell::RefCell::new(Vec::new());
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.label(egui::RichText::new("风扇与电池控制").size(19.0));
                 ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("风扇与电池控制")
+                            .font(egui::FontId::proportional(19.0))
+                            .strong(),
+                    ));
+                    let (icon, _) = ui.allocate_exact_size(egui::vec2(0.0, 0.0), egui::Sense::hover());
+                    let _ = icon;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.button("暗色");
                     });
@@ -588,13 +596,13 @@ mod layout_tests {
                 ui.columns(2, |cols| {
                     let l = theme::card_frame(pal).show(&mut cols[0], |ui| {
                         fill_card_width(ui);
-                        ui.set_min_height(158.0);
+                        ui.set_min_height(BOTTOM_CARD_MIN_H);
                         theme::section_heading(ui, "电源模式", pal);
                         widgets::mode_buttons(ui, &["静音","均衡","性能","G 模式","自定义"], 2, pal);
                     }).response.rect;
                     let r = theme::card_frame(pal).show(&mut cols[1], |ui| {
                         fill_card_width(ui);
-                        ui.set_min_height(158.0);
+                        ui.set_min_height(BOTTOM_CARD_MIN_H);
                         theme::section_heading(ui, "电池阈值", pal);
                         let w = ui.available_width();
                         widgets::charge_scale(ui, w, 50, 55, Some(79), pal);
@@ -615,6 +623,11 @@ mod layout_tests {
             assert!((l.left() - 8.0).abs() < 0.5, "row {i}: left margin wrong");
             assert!((600.0 - r.right() - 8.0).abs() < 0.5, "row {i}: right margin wrong");
         }
+        let bottom = rows[1].1.bottom();
+        assert!(
+            (372.0 - bottom - 8.0).abs() < 0.5,
+            "bottom margin wrong: {bottom}"
+        );
     }
 
     /// Headless layout probe: verifies both columns get identical card widths
@@ -638,7 +651,7 @@ mod layout_tests {
                     for (i, col) in cols.iter_mut().enumerate() {
                         let resp = theme::card_frame(theme::dark()).show(col, |ui| {
                             fill_card_width(ui);
-                            ui.set_min_height(158.0);
+                            ui.set_min_height(BOTTOM_CARD_MIN_H);
                             let modes: Vec<&str> = if i == 0 {
                                 vec!["静音", "均衡", "性能", "G 模式", "自定义"]
                             } else {

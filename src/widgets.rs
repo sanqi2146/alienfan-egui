@@ -333,6 +333,8 @@ pub fn charge_scale(
 }
 
 /// Segmented mode buttons; returns picked index.
+/// All buttons get the same width and span the full card content width,
+/// so 5 modes are distributed evenly instead of clustering on the left.
 pub fn mode_buttons(
     ui: &mut egui::Ui,
     labels: &[&str],
@@ -340,12 +342,13 @@ pub fn mode_buttons(
     p: Palette,
 ) -> Option<usize> {
     let mut picked = None;
-    // Fixed 600px window: the battery card has 5 modes including two 3-char
-    // labels. Keep one row when it fits, wrap instead of clipping when it does not.
-    // (C-console HTML uses flex-wrap for the same reason.)
-    ui.spacing_mut().item_spacing.x = 4.0;
+    // Keep text compact enough to fit the equal-width cells.
     ui.spacing_mut().button_padding = Vec2::new(3.0, 2.0);
-    ui.horizontal_wrapped(|ui| {
+    let gap = ui.spacing().item_spacing.x;
+    let n = labels.len() as f32;
+    let total = ui.available_width();
+    let btn_w = ((total - gap * (n - 1.0)) / n).max(36.0);
+    ui.horizontal(|ui| {
         for (i, label) in labels.iter().enumerate() {
             let active = i == current;
             let mut txt = egui::RichText::new(*label)
@@ -356,9 +359,8 @@ pub fn mode_buttons(
             }
             let btn = egui::Button::new(txt)
                 .fill(if active { p.accent } else { p.panel })
-                .corner_radius(8.0)
-                .min_size(Vec2::new(40.0, 28.0));
-            if ui.add(btn).clicked() {
+                .corner_radius(8.0);
+            if ui.add_sized(Vec2::new(btn_w, 28.0), btn).clicked() {
                 picked = Some(i);
             }
         }
