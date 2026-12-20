@@ -205,11 +205,11 @@ impl eframe::App for FanApp {
                         if i > 0 {
                             ui.separator();
                         }
-                        let (id, rpm, percent, _boost, _max) = self.fans[i];
+                        let (id, rpm, _percent, _boost, _max) = self.fans[i];
                         let color = if i == 1 { pal.gpu } else { pal.accent };
                         ui.horizontal(|ui| {
                             ui.set_height(62.0);
-                            widgets::fan_gauge(ui, 62.0, rpm, percent, color, pal);
+                            widgets::fan_gauge(ui, 62.0, rpm, color, pal);
                             let avail = ui.available_width() - 30.0;
                             ui.vertical(|ui| {
                                 ui.add_space(6.0);

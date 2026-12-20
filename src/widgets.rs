@@ -24,15 +24,11 @@ fn arc_points(c: Pos2, r: f32, start: f32, end: f32, segs: usize) -> Vec<Pos2> {
         .collect()
 }
 
-/// Circular fan tachometer (blue or green). Shows RPM number; no max text.
-pub fn fan_gauge(
-    ui: &mut egui::Ui,
-    size: f32,
-    rpm: Option<u32>,
-    percent: Option<u32>,
-    color: Color32,
-    p: Palette,
-) {
+/// Circular fan tachometer (blue or green). Arc sweep = rpm / 5200 (full circle = 5200 RPM).
+/// Center shows real hardware RPM; the speed % is drawn separately by the caller.
+pub const RPM_SCALE_MAX: f32 = 5200.0;
+
+pub fn fan_gauge(ui: &mut egui::Ui, size: f32, rpm: Option<u32>, color: Color32, p: Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
     let paint = ui.painter();
     let c = rect.center();
@@ -50,8 +46,9 @@ pub fn fan_gauge(
         let p2 = Pos2::new(c.x + (r - 4.0) * a.cos(), c.y - (r - 4.0) * a.sin());
         paint.add(Shape::line_segment([p1, p2], Stroke::new(1.0, p.faint)));
     }
-    if let Some(pct) = percent {
-        let ve = start + (end - start) * (pct as f32 / 100.0).clamp(0.0, 1.0);
+    if let Some(rv) = rpm {
+        let frac = (rv as f32 / RPM_SCALE_MAX).clamp(0.0, 1.0);
+        let ve = start + (end - start) * frac;
         paint.add(Shape::line(
             arc_points(c, r, start, ve, 40),
             Stroke::new(5.0, color),
