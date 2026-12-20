@@ -210,7 +210,7 @@ impl eframe::App for FanApp {
                         ui.horizontal(|ui| {
                             ui.set_height(56.0);
                             widgets::fan_gauge(ui, 56.0, rpm, color, pal);
-                            let avail = ui.available_width() - 46.0;
+                            let avail = ui.available_width() - 30.0;
                             ui.vertical(|ui| {
                                 ui.add_space(6.0);
                                 ui.add(egui::Label::new(
@@ -258,6 +258,7 @@ impl eframe::App for FanApp {
                 // RIGHT: two temperature charts
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
                     theme::section_heading(ui, "温度", pal);
+                    let w = ui.available_width() - 40.0;
                     for (i, (hist, color, label)) in [
                         (&self.cpu_history, pal.accent, "CPU"),
                         (&self.gpu_history, pal.gpu, "GPU"),
@@ -275,13 +276,11 @@ impl eframe::App for FanApp {
                                     .font(egui::FontId::proportional(9.0))
                                     .color(pal.faint),
                             ));
+                            widgets::temp_chart(ui, w.max(60.0), 46.0, hist, *color, pal);
                             let val = hist
                                 .last()
                                 .map(|(_, v)| format!("{}°", v.round() as i32))
                                 .unwrap_or_else(|| "—".into());
-                            let value_w = 30.0;
-                            let chart_w = (ui.available_width() - value_w - 4.0).max(60.0);
-                            widgets::temp_chart(ui, chart_w, 46.0, hist, *color, pal);
                             ui.add(egui::Label::new(
                                 egui::RichText::new(val)
                                     .font(egui::FontId::proportional(12.0))
@@ -454,9 +453,9 @@ fn install_chinese_font(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 520.0])
-            .with_min_inner_size([760.0, 520.0])
-            .with_max_inner_size([760.0, 520.0])
+            .with_inner_size([600.0, 430.0])
+            .with_min_inner_size([600.0, 430.0])
+            .with_max_inner_size([600.0, 430.0])
             .with_resizable(false)
             .with_title("风扇与电池控制"),
         ..Default::default()
