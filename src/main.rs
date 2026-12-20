@@ -57,6 +57,21 @@ fn fill_card_width(ui: &mut egui::Ui) {
     ui.set_min_width(w);
 }
 
+// Fixed widths for the two top-row cards. At 600pt window:
+// CentralPanel margin 8*2 -> 584 content; columns spacing 8 -> 288 per column;
+// card inner margin 14*2 -> 260 content. Every row must sum to <= 260.
+const RESET_BTN_W: f32 = 42.0;
+const CHART_LABEL_W: f32 = 24.0;
+const CHART_VALUE_W: f32 = 36.0;
+
+fn fan_slider_width(available_after_gauge: f32, gap: f32) -> f32 {
+    (available_after_gauge - RESET_BTN_W - gap).max(40.0)
+}
+
+fn temp_chart_width(available: f32, gap: f32) -> f32 {
+    (available - CHART_LABEL_W - CHART_VALUE_W - 2.0 * gap).max(60.0)
+}
+
 impl FanApp {
     fn new() -> Self {
         let (ctrl, init_error) = match AwccController::new() {
@@ -220,7 +235,8 @@ impl eframe::App for FanApp {
                         ui.horizontal(|ui| {
                             ui.set_height(56.0);
                             widgets::fan_gauge(ui, 56.0, rpm, color, pal);
-                            let avail = ui.available_width() - 30.0;
+                            let gap = ui.spacing().item_spacing.x;
+                            let slider_w = fan_slider_width(ui.available_width(), gap);
                             ui.vertical(|ui| {
                                 ui.add_space(6.0);
                                 ui.add(egui::Label::new(
@@ -230,7 +246,7 @@ impl eframe::App for FanApp {
                                 ));
                                 let (nv, stopped) = widgets::fan_grip_slider(
                                     ui,
-                                    avail.max(40.0),
+                                    slider_w,
                                     self.fan_speeds[i],
                                     color,
                                     pal,
@@ -251,7 +267,13 @@ impl eframe::App for FanApp {
                                 }
                             });
                             // reset icon
-                            if ui.button("还原").clicked() {
+                            if ui
+                                .add_sized(
+                                    [RESET_BTN_W, 26.0],
+                                    egui::Button::new("还原"),
+                                )
+                                .clicked()
+                            {
                                 self.fan_speeds[i] = 0;
                                 if let Some(ctrl) = &self.ctrl {
                                     let ok = ctrl.reset_fan_boost(id);
@@ -269,7 +291,8 @@ impl eframe::App for FanApp {
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
                     fill_card_width(ui);
                     theme::section_heading(ui, "温度", pal);
-                    let w = ui.available_width() - 40.0;
+                    let gap = ui.spacing().item_spacing.x;
+                    let w = temp_chart_width(ui.available_width(), gap);
                     for (i, (hist, color, label)) in [
                         (&self.cpu_history, pal.accent, "CPU"),
                         (&self.gpu_history, pal.gpu, "GPU"),
@@ -282,22 +305,28 @@ impl eframe::App for FanApp {
                         }
                         ui.horizontal(|ui| {
                             ui.set_height(56.0);
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(*label)
-                                    .font(egui::FontId::proportional(9.0))
-                                    .color(pal.faint),
-                            ));
-                            widgets::temp_chart(ui, w.max(60.0), 46.0, hist, *color, pal);
+                            ui.add_sized(
+                                [CHART_LABEL_W, 16.0],
+                                egui::Label::new(
+                                    egui::RichText::new(*label)
+                                        .font(egui::FontId::proportional(9.0))
+                                        .color(pal.faint),
+                                ),
+                            );
+                            widgets::temp_chart(ui, w, 46.0, hist, *color, pal);
                             let val = hist
                                 .last()
                                 .map(|(_, v)| format!("{}°", v.round() as i32))
                                 .unwrap_or_else(|| "—".into());
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(val)
-                                    .font(egui::FontId::proportional(12.0))
-                                    .color(*color)
-                                    .strong(),
-                            ));
+                            ui.add_sized(
+                                [CHART_VALUE_W, 16.0],
+                                egui::Label::new(
+                                    egui::RichText::new(val)
+                                        .font(egui::FontId::proportional(12.0))
+                                        .color(*color)
+                                        .strong(),
+                                ),
+                            );
                         });
                     }
                 });
@@ -482,4 +511,161 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(FanApp::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn probe_two_rows() {
+        let ctx = egui::Context::default();
+        install_chinese_font(&ctx);
+        theme::apply(&ctx, theme::dark());
+        let pal = theme::dark();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 430.0),
+            )),
+            ..Default::default()
+        };
+        let all = std::cell::RefCell::new(Vec::new());
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label(egui::RichText::new("风扇与电池控制").size(19.0));
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.button("暗色");
+                    });
+                });
+                ui.add_space(4.0);
+                let t = now_ms();
+                let hist = vec![(t - 60_000.0, 55.0f32), (t, 55.0)];
+                let mut row = 0;
+                // row 1
+                ui.columns(2, |cols| {
+                    let l = theme::card_frame(pal).show(&mut cols[0], |ui| {
+                        fill_card_width(ui);
+                        theme::section_heading(ui, "风扇", pal);
+                        for i in 0..2 {
+                            if i > 0 { ui.separator(); }
+                            let color = if i == 1 { pal.gpu } else { pal.accent };
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                widgets::fan_gauge(ui, 56.0, Some(2100), color, pal);
+                                let gap = ui.spacing().item_spacing.x;
+                                let slider_w = fan_slider_width(ui.available_width(), gap);
+                                ui.vertical(|ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(egui::RichText::new("0%").font(egui::FontId::proportional(11.0)).color(color)));
+                                    widgets::fan_grip_slider(ui, slider_w, 0, color, pal);
+                                });
+                                ui.add_sized([RESET_BTN_W, 26.0], egui::Button::new("还原"));
+                            });
+                        }
+                    }).response.rect;
+                    let r = theme::card_frame(pal).show(&mut cols[1], |ui| {
+                        fill_card_width(ui);
+                        theme::section_heading(ui, "温度", pal);
+                        let gap = ui.spacing().item_spacing.x;
+                        let w = temp_chart_width(ui.available_width(), gap);
+                        for (i, (label, color)) in [("CPU", pal.accent), ("GPU", pal.gpu)].iter().enumerate() {
+                            if i > 0 { ui.separator(); }
+                            ui.horizontal(|ui| {
+                                ui.set_height(56.0);
+                                ui.add_sized([CHART_LABEL_W, 16.0], egui::Label::new(egui::RichText::new(*label).font(egui::FontId::proportional(9.0)).color(pal.faint)));
+                                widgets::temp_chart(ui, w, 46.0, &hist, *color, pal);
+                                ui.add_sized([CHART_VALUE_W, 16.0], egui::Label::new(egui::RichText::new("55°").font(egui::FontId::proportional(12.0)).color(*color).strong()));
+                            });
+                        }
+                    }).response.rect;
+                    all.borrow_mut().push((row, l, r));
+                    row += 1;
+                });
+                ui.add_space(10.0);
+                // row 2
+                ui.columns(2, |cols| {
+                    let l = theme::card_frame(pal).show(&mut cols[0], |ui| {
+                        fill_card_width(ui);
+                        ui.set_min_height(158.0);
+                        theme::section_heading(ui, "电源模式", pal);
+                        widgets::mode_buttons(ui, &["静音","均衡","性能","G 模式","自定义"], 2, pal);
+                    }).response.rect;
+                    let r = theme::card_frame(pal).show(&mut cols[1], |ui| {
+                        fill_card_width(ui);
+                        ui.set_min_height(158.0);
+                        theme::section_heading(ui, "电池阈值", pal);
+                        let w = ui.available_width();
+                        widgets::charge_scale(ui, w, 50, 55, Some(79), pal);
+                        ui.add_space(6.0);
+                        widgets::mode_buttons(ui, &["自适应","标准","快充","插电","自定义"], 4, pal);
+                    }).response.rect;
+                    all.borrow_mut().push((row, l, r));
+                });
+            });
+        });
+        for (i, l, r) in all.borrow().iter() {
+            println!("row {}: left {:?} w={} | right {:?} w={} | gap={} | margins L={} R={}", i, l, l.width(), r, r.width(), r.left()-l.right(), l.left(), 600.0-r.right());
+        }
+        let rows = all.borrow();
+        for (i, l, r) in rows.iter() {
+            assert!((l.width() - r.width()).abs() < 0.5, "row {i}: widths differ");
+            assert!((r.left() - l.right() - 8.0).abs() < 0.5, "row {i}: gap wrong");
+            assert!((l.left() - 8.0).abs() < 0.5, "row {i}: left margin wrong");
+            assert!((600.0 - r.right() - 8.0).abs() < 0.5, "row {i}: right margin wrong");
+        }
+    }
+
+    /// Headless layout probe: verifies both columns get identical card widths
+    /// and symmetric outer margins in a 600x430 window.
+    #[test]
+    fn cards_are_equal_width_with_symmetric_margins() {
+        let ctx = egui::Context::default();
+        install_chinese_font(&ctx);
+        theme::apply(&ctx, theme::dark());
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 430.0),
+            )),
+            ..Default::default()
+        };
+        let rects = std::cell::RefCell::new(Vec::new());
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    for (i, col) in cols.iter_mut().enumerate() {
+                        let resp = theme::card_frame(theme::dark()).show(col, |ui| {
+                            fill_card_width(ui);
+                            ui.set_min_height(158.0);
+                            let modes: Vec<&str> = if i == 0 {
+                                vec!["静音", "均衡", "性能", "G 模式", "自定义"]
+                            } else {
+                                vec!["自适应", "标准", "快充", "插电", "自定义"]
+                            };
+                            widgets::mode_buttons(ui, &modes, 2, theme::dark());
+                        });
+                        rects.borrow_mut().push(resp.response.rect);
+                    }
+                });
+            });
+        });
+        let r = rects.borrow();
+        println!("card rects: {:?}", r);
+        assert_eq!(r.len(), 2);
+        let (l, rt) = (r[0], r[1]);
+        assert!(
+            (l.width() - rt.width()).abs() < 1.0,
+            "widths differ: left={} right={}",
+            l.width(),
+            rt.width()
+        );
+        assert!(
+            (l.left() - (600.0 - rt.right())).abs() < 1.0,
+            "margins differ: left={} right={}",
+            l.left(),
+            600.0 - rt.right()
+        );
+    }
 }
