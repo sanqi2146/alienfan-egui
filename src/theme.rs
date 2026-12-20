@@ -16,6 +16,7 @@ pub struct Palette {
     pub gpu: Color32,  // green — GPU / fan 51
     pub warn: Color32, // orange — charge stop
     pub ok: Color32,
+    pub g_mode: Color32, // icon purple — selected G mode
 }
 
 pub fn dark() -> Palette {
@@ -31,6 +32,7 @@ pub fn dark() -> Palette {
         gpu: C(52, 211, 153),
         warn: C(240, 138, 69),
         ok: C(46, 201, 138),
+        g_mode: C(168, 104, 255),
     }
 }
 
@@ -47,6 +49,7 @@ pub fn light() -> Palette {
         gpu: C(22, 163, 74),
         warn: C(232, 114, 44),
         ok: C(26, 157, 104),
+        g_mode: C(168, 104, 255),
     }
 }
 

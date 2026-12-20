@@ -398,8 +398,13 @@ pub fn mode_buttons(
             if active {
                 txt = txt.strong();
             }
+            let active_fill = if *label == "G 模式" {
+                p.g_mode // match the app icon's purple for G mode
+            } else {
+                p.accent
+            };
             let btn = egui::Button::new(txt)
-                .fill(if active { p.accent } else { p.panel })
+                .fill(if active { active_fill } else { p.panel })
                 .corner_radius(8.0);
             if ui.add_sized(Vec2::new(btn_w, 28.0), btn).clicked() {
                 picked = Some(i);
