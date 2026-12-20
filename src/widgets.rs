@@ -259,8 +259,8 @@ pub fn charge_scale(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let paint = ui.painter();
     let track = Rect::from_min_max(
-        Pos2::new(rect.min.x + 4.0, rect.min.y + 16.0),
-        Pos2::new(rect.max.x - 4.0, rect.min.y + 24.0),
+        Pos2::new(rect.min.x + 4.0, rect.min.y + 18.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 26.0),
     );
     let x_at = |v: i32| track.min.x + track.width() * (v.clamp(0, 100) as f32 / 100.0);
     paint.rect_filled(track, 4.0, p.line);
@@ -278,7 +278,7 @@ pub fn charge_scale(
             p.gpu,
         ));
         paint.text(
-            Pos2::new(cx, track.max.y + 16.0),
+            Pos2::new(cx, track.max.y + 4.0),
             Align2::CENTER_TOP,
             format!("{}%", cur),
             FontId::proportional(9.0),
@@ -298,16 +298,17 @@ pub fn charge_scale(
         2.0,
         p.warn,
     );
+    // Labels on opposite sides of their grips so they never collide even at diff=5.
     paint.text(
-        Pos2::new(sx, track.max.y + 3.0),
-        Align2::CENTER_TOP,
+        Pos2::new(sx - 4.0, track.min.y - 3.0),
+        Align2::RIGHT_BOTTOM,
         format!("起 {}", start),
         FontId::proportional(9.0),
         p.accent,
     );
     paint.text(
-        Pos2::new(ex, track.max.y + 3.0),
-        Align2::CENTER_TOP,
+        Pos2::new(ex + 4.0, track.min.y - 3.0),
+        Align2::LEFT_BOTTOM,
         format!("停 {}", stop),
         FontId::proportional(9.0),
         p.warn,

@@ -297,6 +297,7 @@ impl eframe::App for FanApp {
             ui.columns(2, |cols| {
                 // LEFT: power modes + custom curve
                 theme::card_frame(pal).show(&mut cols[0], |ui| {
+                    ui.set_min_height(195.0);
                     theme::section_heading(ui, "电源模式", pal);
                     let modes: Vec<&str> = ThermalMode::all().iter().map(|m| m.label()).collect();
                     let current = ThermalMode::all()
@@ -336,6 +337,7 @@ impl eframe::App for FanApp {
                 });
                 // RIGHT: battery threshold
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
+                    ui.set_min_height(195.0);
                     theme::section_heading(ui, "电池阈值", pal);
                     if let Some(err) = &self.battery_error {
                         ui.colored_label(pal.warn, format!("电池接口: {err}"));
@@ -451,8 +453,8 @@ fn install_chinese_font(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([680.0, 560.0])
-            .with_min_inner_size([560.0, 460.0])
+            .with_inner_size([680.0, 495.0])
+            .with_min_inner_size([560.0, 440.0])
             .with_title("风扇与电池控制"),
         ..Default::default()
     };
