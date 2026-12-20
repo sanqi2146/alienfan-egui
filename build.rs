@@ -39,6 +39,13 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.add_toolkit_include(true);
         res.set_icon("assets/icon.ico");
+        res.set("FileDescription", "G-Box");
+        res.set("ProductName", "G-Box");
+        let exe_name = format!(
+            "G-Box-v{}.exe",
+            env::var("CARGO_PKG_VERSION").unwrap_or_default()
+        );
+        res.set("OriginalFilename", &exe_name);
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

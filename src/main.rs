@@ -327,10 +327,15 @@ impl eframe::App for FanApp {
             // header
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(
-                    egui::RichText::new("风扇与电池控制")
-                        .font(egui::FontId::proportional(19.0))
+                    egui::RichText::new("G-Box")
+                        .font(egui::FontId::proportional(20.0))
                         .color(pal.text)
                         .strong(),
+                ));
+                ui.add(egui::Label::new(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .font(egui::FontId::proportional(10.0))
+                        .color(pal.faint),
                 ));
                 let (icon, _) = ui.allocate_exact_size(egui::vec2(0.0, 0.0), egui::Sense::hover());
                 let _ = icon;
@@ -630,11 +635,11 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([600.0, NORMAL_H])
             .with_max_inner_size([600.0, NORMAL_H])
             .with_resizable(false)
-            .with_title("风扇与电池控制"),
+            .with_title("G-Box"),
         ..Default::default()
     };
     eframe::run_native(
-        "Alienware 风扇控制",
+        "G-Box",
         options,
         Box::new(|cc| {
             install_chinese_font(&cc.egui_ctx);

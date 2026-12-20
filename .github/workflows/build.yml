@@ -1,4 +1,4 @@
-name: Build alienfan-egui
+name: Build G-Box
 
 on:
   push:
@@ -17,6 +17,13 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
 
@@ -24,12 +31,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          Copy-Item "target\x86_64-pc-windows-msvc\release\alienfan-egui.exe" -Destination artifacts -Force
+          $name = "G-Box-v${{ steps.ver.outputs.version }}.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\g-box.exe" -Destination "artifacts\$name" -Force
           Get-ChildItem artifacts | Select-Object Name, Length
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: alienfan-egui-x64
+          name: G-Box-v${{ steps.ver.outputs.version }}-win64
           path: artifacts/*
           if-no-files-found: error

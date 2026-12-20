@@ -1,8 +1,8 @@
 [package]
-name = "alienfan-egui"
-version = "1.1.9"
+name = "g-box"
+version = "1.2.0"
 edition = "2021"
-description = "Alienware/Dell G-series fan and power mode control with egui"
+description = "G-Box — Alienware/Dell G-series fan, power mode and battery control with egui"
 
 [build-dependencies]
 winresource = "0.1"
