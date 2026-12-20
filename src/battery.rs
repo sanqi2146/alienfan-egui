@@ -206,6 +206,19 @@ impl BatteryController {
         self.set("PrimaryBattChargeCfg", mode.as_str())
     }
 
+    /// Read current battery charge level from root\CIMV2 Win32_Battery.
+    pub fn read_charge_percent() -> Option<u32> {
+        #[derive(Deserialize, Debug)]
+        #[serde(rename = "Win32_Battery")]
+        struct Batt {
+            #[serde(rename = "EstimatedChargeRemaining")]
+            pct: u32,
+        }
+        let con = WMIConnection::with_namespace_path("root\\CIMV2").ok()?;
+        let list: Vec<Batt> = con.query().ok()?;
+        list.first().map(|b| b.pct)
+    }
+
     /// Set custom charge thresholds. Rules verified on G16 7630:
     /// start 50-95, stop 55-100, stop-start >= 5.
     pub fn set_thresholds(&self, start: i32, stop: i32) -> Result<(), String> {

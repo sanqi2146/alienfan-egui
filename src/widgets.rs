@@ -1,272 +1,444 @@
-//! Self-drawn instrument-panel widgets: radial fan gauge, thermal bar, charge scale.
-//! egui 0.31 removed Shape::arc, so arcs are approximated with Shape::line (polyline).
+//! Self-drawn dashboard widgets matching the C-console HTML prototype.
+//! egui 0.31 has no Shape::arc — arcs are polylines; charts are painted manually.
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::theme::{ACCENT, BG, MUTED, PANEL, TEXT, WARN};
+use crate::theme::Palette;
 
-/// Draw a filled arc as a polyline of short segments.
-/// Angles in radians; egui y-axis points down, so canvas math uses standard atan2 with y flipped.
-fn arc_points(center: Pos2, radius: f32, start: f32, end: f32, segments: usize) -> Vec<Pos2> {
-    (0..=segments)
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64
+}
+
+fn arc_points(c: Pos2, r: f32, start: f32, end: f32, segs: usize) -> Vec<Pos2> {
+    (0..=segs)
         .map(|i| {
-            let t = i as f32 / segments as f32;
-            let a = start + (end - start) * t;
-            // negate sin so 0 rad = right, positive = counter-clockwise visually
-            Pos2::new(center.x + radius * a.cos(), center.y - radius * a.sin())
+            let a = start + (end - start) * (i as f32 / segs as f32);
+            Pos2::new(c.x + r * a.cos(), c.y - r * a.sin())
         })
         .collect()
 }
 
-/// Circular fan tachometer. value/max drives the colored sweep; shows big number + unit.
+/// Circular fan tachometer (blue or green). Shows RPM number; no max text.
 pub fn fan_gauge(
     ui: &mut egui::Ui,
     size: f32,
-    label: &str,
     rpm: Option<u32>,
     percent: Option<u32>,
-    max_rpm: Option<u32>,
+    color: Color32,
+    p: Palette,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), egui::Sense::hover());
-    let p = ui.painter();
-    let center = rect.center();
-    let radius = size * 0.38;
-    // 270-degree sweep: from 225deg (bottom-left) clockwise to -45deg (bottom-right).
-    // 225deg (bottom-left) sweeping counter-clockwise to -45deg (bottom-right).
-    let start: f32 = std::f32::consts::PI * 1.25;
-    let end: f32 = -std::f32::consts::PI * 0.25;
-    let span = (end - start).abs();
-
-    // track
-    p.add(Shape::line(
-        arc_points(center, radius, start, end, 48),
-        Stroke::new(9.0f32, PANEL),
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
+    let paint = ui.painter();
+    let c = rect.center();
+    let r = size * 0.40;
+    let start = std::f32::consts::PI * 1.25;
+    let end = -std::f32::consts::PI * 0.25;
+    paint.add(Shape::line(
+        arc_points(c, r, start, end, 48),
+        Stroke::new(5.0, p.line),
     ));
     // ticks
     for i in 0..=10 {
         let a = start + (end - start) * (i as f32 / 10.0);
-        let inner = radius - 13.0;
-        let outer = radius - 7.0;
-        let p1 = Pos2::new(center.x + inner * a.cos(), center.y - inner * a.sin());
-        let p2 = Pos2::new(center.x + outer * a.cos(), center.y - outer * a.sin());
-        p.add(Shape::line_segment([p1, p2], Stroke::new(1.5f32, MUTED)));
+        let p1 = Pos2::new(c.x + (r - 9.0) * a.cos(), c.y - (r - 9.0) * a.sin());
+        let p2 = Pos2::new(c.x + (r - 4.0) * a.cos(), c.y - (r - 4.0) * a.sin());
+        paint.add(Shape::line_segment([p1, p2], Stroke::new(1.0, p.faint)));
     }
-    // value sweep (color by load)
     if let Some(pct) = percent {
-        let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
-        let val_end = start + (end - start) * frac;
-        let color = gauge_color(pct);
-        p.add(Shape::line(
-            arc_points(center, radius, start, val_end, 40),
-            Stroke::new(9.0f32, color),
+        let ve = start + (end - start) * (pct as f32 / 100.0).clamp(0.0, 1.0);
+        paint.add(Shape::line(
+            arc_points(c, r, start, ve, 40),
+            Stroke::new(5.0, color),
         ));
-        // end cap dot
-        let cap = Pos2::new(
-            center.x + radius * val_end.cos(),
-            center.y - radius * val_end.sin(),
-        );
-        p.add(Shape::circle_filled(cap, 5.5f32, color));
+        let cap = Pos2::new(c.x + r * ve.cos(), c.y - r * ve.sin());
+        paint.add(Shape::circle_filled(cap, 3.0, color));
     }
-
-    // center big number
     let big = rpm.map(|v| v.to_string()).unwrap_or_else(|| "--".into());
-    p.text(
-        center + Vec2::new(0.0, -6.0),
+    paint.text(
+        c + Vec2::new(0.0, -5.0),
         Align2::CENTER_CENTER,
         big,
-        FontId::proportional(size * 0.30),
-        TEXT,
+        FontId::proportional(size * 0.27),
+        p.text,
     );
-    p.text(
-        center + Vec2::new(0.0, size * 0.13),
+    paint.text(
+        c + Vec2::new(0.0, size * 0.14),
         Align2::CENTER_CENTER,
         "RPM",
-        FontId::proportional(11.0),
-        MUTED,
-    );
-    // percent under center
-    if let Some(pct) = percent {
-        p.text(
-            center + Vec2::new(0.0, size * 0.24),
-            Align2::CENTER_CENTER,
-            format!("{pct}%"),
-            FontId::proportional(12.0),
-            ACCENT,
-        );
-    }
-    // label + max at bottom of widget
-    p.text(
-        Pos2::new(rect.min.x + 4.0, rect.max.y - 14.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.0),
-        TEXT,
-    );
-    if let Some(m) = max_rpm {
-        p.text(
-            Pos2::new(rect.max.x - 4.0, rect.max.y - 14.0),
-            Align2::RIGHT_CENTER,
-            format!("/ {m}"),
-            FontId::proportional(10.0),
-            MUTED,
-        );
-    }
-    let _ = span;
-}
-
-/// Color ramp: calm teal -> amber -> warning orange as load rises.
-fn gauge_color(pct: u32) -> Color32 {
-    match pct {
-        0..=50 => ACCENT,
-        51..=80 => Color32::from_rgb(232, 200, 74),
-        _ => WARN,
-    }
-}
-
-/// Horizontal thermal bar with numeric readout and gentle gradient segments.
-pub fn thermal_bar(ui: &mut egui::Ui, width: f32, label: &str, temp: Option<u32>) {
-    let height = 34.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let p = ui.painter();
-    // label
-    p.text(
-        rect.min + Vec2::new(2.0, 6.0),
-        Align2::LEFT_TOP,
-        label,
-        FontId::proportional(12.0),
-        TEXT,
-    );
-    // bar track
-    let bar_y = rect.min.y + 20.0;
-    let bar_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 2.0, bar_y),
-        Pos2::new(rect.max.x - 2.0, bar_y + 8.0),
-    );
-    p.rect_filled(bar_rect, 3.0f32, PANEL);
-    if let Some(t) = temp {
-        // 30C..100C mapped to 0..1
-        let frac = ((t as f32 - 30.0) / 70.0).clamp(0.0, 1.0);
-        let fill_w = bar_rect.width() * frac;
-        if fill_w > 0.0 {
-            let fill = Rect::from_min_max(
-                bar_rect.min,
-                Pos2::new(bar_rect.min.x + fill_w, bar_rect.max.y),
-            );
-            p.rect_filled(fill, 3.0f32, gauge_color((frac * 100.0) as u32));
-        }
-        p.text(
-            Pos2::new(rect.max.x - 2.0, rect.min.y + 6.0),
-            Align2::RIGHT_TOP,
-            format!("{t}°C"),
-            FontId::proportional(13.0),
-            gauge_color((frac * 100.0) as u32),
-        );
-    } else {
-        p.text(
-            Pos2::new(rect.max.x - 2.0, rect.min.y + 6.0),
-            Align2::RIGHT_TOP,
-            "--°C",
-            FontId::proportional(13.0),
-            MUTED,
-        );
-    }
-}
-
-/// Horizontal 0-100 charge scale with start/stop markers and highlighted band.
-pub fn charge_scale(ui: &mut egui::Ui, width: f32, start: i32, stop: i32) {
-    let height = 52.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let p = ui.painter();
-    let bar_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 2.0, rect.min.y + 14.0),
-        Pos2::new(rect.max.x - 2.0, rect.min.y + 30.0),
-    );
-    p.rect_filled(bar_rect, 3.0f32, PANEL);
-    // highlighted band [start, stop]
-    let x_at =
-        |v: i32| -> f32 { bar_rect.min.x + bar_rect.width() * (v.clamp(0, 100) as f32 / 100.0) };
-    let band = Rect::from_min_max(
-        Pos2::new(x_at(start), bar_rect.min.y),
-        Pos2::new(x_at(stop), bar_rect.max.y),
-    );
-    p.rect_filled(
-        band,
-        3.0f32,
-        Color32::from_rgba_unmultiplied(61, 214, 196, 90),
-    );
-    // ticks every 20%
-    for v in (0..=100).step_by(20) {
-        let x = x_at(v);
-        p.add(Shape::line_segment(
-            [
-                Pos2::new(x, bar_rect.max.y + 2.0),
-                Pos2::new(x, bar_rect.max.y + 6.0),
-            ],
-            Stroke::new(1.0f32, MUTED),
-        ));
-        p.text(
-            Pos2::new(x, bar_rect.max.y + 8.0),
-            Align2::CENTER_TOP,
-            v.to_string(),
-            FontId::proportional(9.0),
-            MUTED,
-        );
-    }
-    // start marker
-    let sx = x_at(start);
-    p.add(Shape::line_segment(
-        [
-            Pos2::new(sx, bar_rect.min.y - 3.0),
-            Pos2::new(sx, bar_rect.max.y + 1.0),
-        ],
-        Stroke::new(2.0f32, TEXT),
-    ));
-    p.text(
-        Pos2::new(sx, bar_rect.min.y - 4.0),
-        Align2::CENTER_BOTTOM,
-        format!("起 {start}"),
-        FontId::proportional(10.0),
-        TEXT,
-    );
-    // stop marker
-    let ex = x_at(stop);
-    p.add(Shape::line_segment(
-        [
-            Pos2::new(ex, bar_rect.min.y - 3.0),
-            Pos2::new(ex, bar_rect.max.y + 1.0),
-        ],
-        Stroke::new(2.0f32, WARN),
-    ));
-    p.text(
-        Pos2::new(ex, bar_rect.min.y - 4.0),
-        Align2::CENTER_BOTTOM,
-        format!("停 {stop}"),
-        FontId::proportional(10.0),
-        WARN,
+        FontId::proportional(8.0),
+        p.faint,
     );
 }
 
-/// Mode selector rendered as discrete segments with the active one filled (dashboard style).
-pub fn mode_buttons<T: Copy + PartialEq>(
+/// Grip-style fan speed slider (like the battery scale). Returns new percent if changed.
+pub fn fan_grip_slider(
     ui: &mut egui::Ui,
-    modes: &[(T, &'static str)],
-    current: T,
-) -> Option<T> {
+    width: f32,
+    value: u32,
+    color: Color32,
+    p: Palette,
+) -> (Option<u32>, bool) {
+    let height = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let paint = ui.painter();
+    let track = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.0, rect.center().y - 2.5),
+        Pos2::new(rect.max.x - 2.0, rect.center().y + 2.5),
+    );
+    paint.rect_filled(track, 3.0, p.line);
+    let frac = (value as f32 / 100.0).clamp(0.0, 1.0);
+    let gx = track.min.x + track.width() * frac;
+    let fill = Rect::from_min_max(track.min, Pos2::new(gx, track.max.y));
+    paint.rect_filled(fill, 3.0, color);
+    // grip bar
+    let grip = Rect::from_center_size(Pos2::new(gx, rect.center().y), Vec2::new(5.0, 19.0));
+    paint.rect_filled(grip, 2.0, color);
+    let mut new_val = None;
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            new_val = Some(
+                ((pos.x - track.min.x) / track.width() * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32,
+            );
+        }
+    }
+    (new_val, resp.drag_stopped())
+}
+
+/// Temperature chart with auto Y-scale (fit history), time axis, hover tooltip.
+/// history: (timestamp_ms, temperature). window = 90s.
+pub fn temp_chart(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    history: &[(f64, f32)],
+    color: Color32,
+    p: Palette,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let paint = ui.painter();
+    if history.is_empty() {
+        paint.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "—",
+            FontId::proportional(11.0),
+            p.faint,
+        );
+        return;
+    }
+    let window_ms = 90_000.0;
+    let t_max = now_ms();
+    let t_min = t_max - window_ms;
+    let L = rect.min.x + 4.0;
+    let R = rect.max.x - 4.0;
+    let T = rect.min.y + 10.0;
+    let B = rect.max.y - 10.0;
+    let W = R - L;
+    let H = B - T;
+
+    // visible points
+    let visible: Vec<&(f64, f32)> = history.iter().filter(|(t, _)| *t >= t_min).collect();
+    if visible.is_empty() {
+        return;
+    }
+    // auto Y scale with padding
+    let vals: Vec<f32> = visible.iter().map(|(_, v)| *v).collect();
+    let dmin = vals.iter().cloned().fold(f32::INFINITY, f32::min);
+    let dmax = vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let pad = (dmax - dmin).mul_add(0.18, 2.0).max(2.0);
+    let ylo = dmin - pad;
+    let yhi = dmax + pad;
+    let x_of = |t: f64| L + W * ((t - t_min) / window_ms).clamp(0.0, 1.0) as f32;
+    let y_of = |v: f32| B - H * ((v - ylo) / (yhi - ylo)).clamp(0.0, 1.0);
+
+    // grid at 3 levels with temp labels
+    for f in [0.0f32, 0.5, 1.0] {
+        let v = ylo + (yhi - ylo) * f;
+        let y = y_of(v);
+        paint.add(Shape::line_segment(
+            [Pos2::new(L, y), Pos2::new(R, y)],
+            Stroke::new(0.7, p.line),
+        ));
+        paint.text(
+            Pos2::new(L + 2.0, y - 6.0),
+            Align2::LEFT_TOP,
+            format!("{}°", v.round() as i32),
+            FontId::proportional(8.0),
+            p.faint,
+        );
+    }
+    // time axis labels
+    paint.text(
+        Pos2::new(L, B + 1.0),
+        Align2::LEFT_TOP,
+        "-90s",
+        FontId::proportional(8.0),
+        p.faint,
+    );
+    paint.text(
+        Pos2::new(L + W / 2.0, B + 1.0),
+        Align2::CENTER_TOP,
+        "-45s",
+        FontId::proportional(8.0),
+        p.faint,
+    );
+    paint.text(
+        Pos2::new(R, B + 1.0),
+        Align2::RIGHT_TOP,
+        "now",
+        FontId::proportional(8.0),
+        p.faint,
+    );
+    // line
+    let pts: Vec<Pos2> = visible
+        .iter()
+        .map(|(t, v)| Pos2::new(x_of(*t), y_of(*v)))
+        .collect();
+    if pts.len() >= 2 {
+        paint.add(Shape::line(pts.clone(), Stroke::new(1.8, color)));
+    }
+    if let Some(last) = pts.last() {
+        paint.add(Shape::circle_filled(*last, 2.6, color));
+    }
+    // hover: nearest point by x
+    if let Some(hp) = resp.hover_pos() {
+        if hp.x >= L && hp.x <= R {
+            let target_t = t_min + ((hp.x - L) / W) as f64 * window_ms;
+            let best = visible
+                .iter()
+                .min_by(|a, b| {
+                    ((a.0 - target_t as f64).abs()).total_cmp(&(b.0 - target_t as f64).abs())
+                })
+                .unwrap();
+            let bx = x_of(best.0);
+            let by = y_of(best.1);
+            paint.add(Shape::line_segment(
+                [Pos2::new(bx, T), Pos2::new(bx, B)],
+                Stroke::new(1.0, color),
+            ));
+            paint.add(Shape::circle_filled(Pos2::new(bx, by), 3.5, color));
+            // tooltip
+            let secs = (best.0 / 1000.0) as u64;
+            let clock = chrono_time(secs);
+            let txt = format!("{} · {:.1}°C", clock, best.1);
+            let tip_pos = Pos2::new((bx + rect.min.x).min(R - 40.0).max(L + 40.0), by - 8.0);
+            paint.text(
+                tip_pos,
+                Align2::CENTER_BOTTOM,
+                txt,
+                FontId::proportional(9.0),
+                p.text,
+            );
+        }
+    }
+}
+
+/// Simple UTC+8 clock string from unix seconds (no chrono dependency).
+fn chrono_time(secs: u64) -> String {
+    let s = secs % 86400;
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    format!("{:02}:{:02}:{:02}", (h + 8) % 24, m, sec)
+}
+
+/// Battery charge scale: track, highlighted band, two draggable grips + current-level dot.
+/// Returns (start, stop, changed) — start/stop in 0..100, diff always >= 5.
+pub fn charge_scale(
+    ui: &mut egui::Ui,
+    width: f32,
+    start: i32,
+    stop: i32,
+    current: Option<u32>,
+    p: Palette,
+) -> (i32, i32, bool) {
+    let height = 54.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let paint = ui.painter();
+    let track = Rect::from_min_max(
+        Pos2::new(rect.min.x + 4.0, rect.min.y + 16.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 24.0),
+    );
+    let x_at = |v: i32| track.min.x + track.width() * (v.clamp(0, 100) as f32 / 100.0);
+    paint.rect_filled(track, 4.0, p.line);
+    let band = Rect::from_min_max(
+        Pos2::new(x_at(start), track.min.y),
+        Pos2::new(x_at(stop), track.max.y),
+    );
+    paint.rect_filled(band, 4.0, p.accent_soft);
+    // current level dot (green)
+    if let Some(cur) = current {
+        let cx = x_at(cur.clamp(0, 100) as i32);
+        paint.add(Shape::circle_filled(
+            Pos2::new(cx, track.center().y),
+            5.0,
+            p.gpu,
+        ));
+        paint.text(
+            Pos2::new(cx, track.max.y + 16.0),
+            Align2::CENTER_TOP,
+            format!("{}%", cur),
+            FontId::proportional(9.0),
+            p.gpu,
+        );
+    }
+    // grips
+    let sx = x_at(start);
+    let ex = x_at(stop);
+    paint.rect_filled(
+        Rect::from_center_size(Pos2::new(sx, track.center().y), Vec2::new(4.0, 19.0)),
+        2.0,
+        p.accent,
+    );
+    paint.rect_filled(
+        Rect::from_center_size(Pos2::new(ex, track.center().y), Vec2::new(4.0, 19.0)),
+        2.0,
+        p.warn,
+    );
+    paint.text(
+        Pos2::new(sx, track.max.y + 3.0),
+        Align2::CENTER_TOP,
+        format!("起 {}", start),
+        FontId::proportional(9.0),
+        p.accent,
+    );
+    paint.text(
+        Pos2::new(ex, track.max.y + 3.0),
+        Align2::CENTER_TOP,
+        format!("停 {}", stop),
+        FontId::proportional(9.0),
+        p.warn,
+    );
+    // drag
+    let mut ns = start;
+    let mut ne = stop;
+    let mut changed = false;
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let v = ((pos.x - track.min.x) / track.width() * 100.0).round() as i32;
+            // nearest grip
+            if (v - start).abs() <= (v - stop).abs() {
+                ns = v.clamp(50, (stop - 5).min(95));
+            } else {
+                ne = v.clamp((start + 5).max(55), 100);
+            }
+            changed = ns != start || ne != stop;
+        }
+    }
+    (ns, ne, changed)
+}
+
+/// Segmented mode buttons; returns picked index.
+pub fn mode_buttons(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    current: usize,
+    p: Palette,
+) -> Option<usize> {
     let mut picked = None;
     ui.horizontal(|ui| {
-        for (m, label) in modes {
-            let active = *m == current;
-            let mut txt = egui::RichText::new(*label).color(if active { BG } else { TEXT });
+        for (i, label) in labels.iter().enumerate() {
+            let active = i == current;
+            let mut txt = egui::RichText::new(*label).color(if active { p.bg } else { p.text });
             if active {
                 txt = txt.strong();
             }
             let btn = egui::Button::new(txt)
-                .fill(if active { ACCENT } else { PANEL })
-                .corner_radius(4.0);
+                .fill(if active { p.accent } else { p.panel })
+                .corner_radius(8.0)
+                .min_size(Vec2::new(48.0, 30.0));
             if ui.add(btn).clicked() {
-                picked = Some(*m);
+                picked = Some(i);
             }
         }
     });
     picked
+}
+
+/// Custom fan curve editor: draggable nodes on a temperature->speed chart.
+/// points: (temperature, speed 0..100), sorted by temperature.
+pub fn curve_editor(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    points: &mut [(f32, f32)],
+    p: Palette,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let paint = ui.painter();
+    let L = rect.min.x + 24.0;
+    let R = rect.max.x - 6.0;
+    let T = rect.min.y + 6.0;
+    let B = rect.max.y - 16.0;
+    let W = R - L;
+    let H = B - T;
+    let x_of = |t: f32| L + W * ((t - 20.0) / 80.0).clamp(0.0, 1.0);
+    let y_of = |v: f32| B - H * (v / 100.0).clamp(0.0, 1.0);
+    // grid + labels
+    for v in [0.0f32, 25.0, 50.0, 75.0, 100.0] {
+        let y = y_of(v);
+        paint.add(Shape::line_segment(
+            [Pos2::new(L, y), Pos2::new(R, y)],
+            Stroke::new(0.7, p.line),
+        ));
+        paint.text(
+            Pos2::new(L - 3.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{}%", v as i32),
+            FontId::proportional(8.0),
+            p.faint,
+        );
+    }
+    for t in [30.0f32, 50.0, 70.0, 90.0] {
+        paint.text(
+            Pos2::new(x_of(t), B + 2.0),
+            Align2::CENTER_TOP,
+            format!("{}°", t as i32),
+            FontId::proportional(8.0),
+            p.faint,
+        );
+    }
+    // fill + line
+    let mut poly: Vec<Pos2> = points
+        .iter()
+        .map(|(t, v)| Pos2::new(x_of(*t), y_of(*v)))
+        .collect();
+    if poly.len() >= 2 {
+        let mut fill = poly.clone();
+        fill.push(Pos2::new(poly.last().unwrap().x, B));
+        fill.push(Pos2::new(poly[0].x, B));
+        paint.add(Shape::convex_polygon(fill, p.accent_soft, Stroke::NONE));
+        paint.add(Shape::line(poly.clone(), Stroke::new(2.0, p.accent)));
+    }
+    // nodes
+    for (t, v) in points.iter() {
+        let q = Pos2::new(x_of(*t), y_of(*v));
+        paint.add(Shape::circle_filled(q, 4.5, p.text));
+        paint.add(Shape::circle_stroke(q, 4.5, Stroke::new(2.0, p.accent)));
+    }
+    // drag nearest node's speed
+    let mut changed = false;
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(node) = points.iter_mut().min_by(|a, b| {
+                (x_of(a.0) - pos.x)
+                    .abs()
+                    .total_cmp(&(x_of(b.0) - pos.x).abs())
+            }) {
+                let nv = ((B - pos.y) / H * 100.0).round().clamp(0.0, 100.0);
+                if (node.1 - nv).abs() > 0.5 {
+                    node.1 = nv;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let _ = poly;
+    changed
 }

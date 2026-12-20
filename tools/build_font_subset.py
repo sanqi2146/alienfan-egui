@@ -23,7 +23,7 @@ for pat in SRC_PATTERNS:
         chars.update(re.findall(r"[\u4e00-\u9fff]", text))
 
 # Add full-width punctuation, ASCII, and common symbols used in UI.
-extra = "　，。、：；（）！？％°·—－0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz %/:+-.()[]<>|"
+extra = "　，。、：；（）！？％°·—－↺☾☀0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz %/:+-.()[]<>|"
 chars.update(extra)
 
 charlist = "".join(sorted(chars))
