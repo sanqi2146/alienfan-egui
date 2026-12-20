@@ -7,6 +7,14 @@
 
 ---
 
+## 1.1.8（2026-12-20）— 图标与管理员启动
+
+- 新增应用图标：按游匣 G 徽标比例矢量重绘的紫色 G + 深灰圆角方形底（`tools/make_icon.py` 可重新生成，无形变/无图片描边）
+- `assets/icon.ico` 嵌入 exe 资源（16/24/32/48/64/128/256），窗口/任务栏图标使用内嵌 128×128 RGBA（`egui::IconData`，启动无需图片解码）
+- 新增 `build.rs` + `winresource`：自动定位 Windows SDK 的 `rc.exe`（不依赖注册表），编译图标与 manifest
+- Manifest 设置 `requireAdministrator`：双击默认弹 UAC 以管理员身份运行
+- 版本 1.1.8
+
 ## 1.1.7（2026-12-20）— 加载提速 + 滑块跟手 + 自定义完整显示
 
 - **启动慢根因**：`BatteryController::read()` 实测约 4.7 s（BIOS WMI 本身慢，WHERE 过滤和二次读取都无效）。现改为独立电池工作线程：窗口先出现（`FanApp::new` 实测 368 ms），电池卡显示「正在读取电池阈值…」，读完自动填充；电池写入/切换也走该线程串行执行，不再卡 UI
