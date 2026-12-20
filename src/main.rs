@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod battery;
+mod theme;
 mod wmi_ctrl;
 
 use battery::{BatteryController, BatteryState, ChargeMode};
@@ -26,8 +27,8 @@ struct FanApp {
     battery: Option<BatteryController>,
     battery_state: Option<BatteryState>,
     battery_error: Option<String>,
-    batt_start: i32,
-    batt_stop: i32,
+    batt_start: Option<i32>,
+    batt_stop: Option<i32>,
     batt_status: Option<String>,
 }
 
@@ -37,13 +38,14 @@ impl FanApp {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         };
+        // Never fabricate threshold values — show "—" if the read fails.
         let (battery, battery_state, battery_error, batt_start, batt_stop) =
             match BatteryController::new() {
                 Ok(b) => match b.read() {
-                    Ok(s) => (Some(b), Some(s.clone()), None, s.start, s.stop),
-                    Err(e) => (Some(b), None, Some(e), 50, 80),
+                    Ok(s) => (Some(b), Some(s.clone()), None, Some(s.start), Some(s.stop)),
+                    Err(e) => (Some(b), None, Some(e), None, None),
                 },
-                Err(e) => (None, None, Some(e), 50, 80),
+                Err(e) => (None, None, Some(e), None, None),
             };
         let mut app = FanApp {
             ctrl,
@@ -123,8 +125,19 @@ impl eframe::App for FanApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Alienware 风扇控制");
-            ui.separator();
+            ui.add(egui::Label::new(
+                egui::RichText::new("Alienware 风扇控制")
+                    .font(egui::FontId::proportional(20.0))
+                    .color(theme::TEXT)
+                    .strong(),
+            ));
+            theme::muted(
+                ui,
+                format!(
+                    "v{} · 电源模式 / 风扇调速 / 电池阈值",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
 
             if let Some(err) = &self.init_error {
                 ui.colored_label(egui::Color32::RED, format!("初始化失败: {err}"));
@@ -147,13 +160,16 @@ impl eframe::App for FanApp {
                 ));
             });
             if let Some(ctrl) = &self.ctrl {
-                ui.label(format!(
-                    "探测: System ID=0x{:02X} | G-Mode={} | TCC={} | XMP={}",
-                    ctrl.info.system_id,
-                    yes_no(ctrl.info.is_gmode),
-                    yes_no(ctrl.info.is_tcc),
-                    yes_no(ctrl.info.is_xmp)
-                ));
+                theme::muted(
+                    ui,
+                    format!(
+                        "System ID=0x{:04X} · G-Mode {} · TCC {} · XMP {}",
+                        ctrl.info.system_id,
+                        yes_no(ctrl.info.is_gmode),
+                        yes_no(ctrl.info.is_tcc),
+                        yes_no(ctrl.info.is_xmp)
+                    ),
+                );
                 ui.label(format!(
                     "模式表: {} | 当前电源码: 0x{:02X}",
                     if ctrl.ustt { "USTT" } else { "标准" },
@@ -161,8 +177,7 @@ impl eframe::App for FanApp {
                 ));
             }
 
-            ui.separator();
-            ui.label("电源模式:");
+            theme::section_heading(ui, "电源模式");
             ui.horizontal_wrapped(|ui| {
                 for mode in ThermalMode::all() {
                     let selected = self.selected_mode == *mode;
@@ -188,8 +203,7 @@ impl eframe::App for FanApp {
                 ui.label(status);
             }
 
-            ui.separator();
-            ui.label("温度传感器:");
+            theme::section_heading(ui, "温度传感器");
             egui::Grid::new("temps")
                 .num_columns(2)
                 .striped(true)
@@ -204,8 +218,7 @@ impl eframe::App for FanApp {
                     }
                 });
 
-            ui.separator();
-            ui.label("风扇:");
+            theme::section_heading(ui, "风扇");
             for (i, (id, rpm, percent, boost, max)) in self.fans.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!(
@@ -247,8 +260,7 @@ impl eframe::App for FanApp {
                 ));
             }
 
-            ui.separator();
-            ui.label("高级控制（来自 AlienFan SDK）:");
+            theme::section_heading(ui, "高级控制");
             ui.label(format!(
                 "当前电源码: {} | TCC (CPU 降压): {} | XMP: {}",
                 self.power_raw
@@ -265,8 +277,7 @@ impl eframe::App for FanApp {
                 self.last_refresh = Instant::now() - Duration::from_secs(10);
             }
 
-            ui.separator();
-            ui.heading("电池充电阈值");
+            theme::section_heading(ui, "电池充电阈值");
             if let Some(err) = &self.battery_error {
                 ui.colored_label(egui::Color32::RED, format!("电池接口: {err}"));
             } else if let Some(state) = self.battery_state.clone() {
@@ -286,6 +297,8 @@ impl eframe::App for FanApp {
                                 self.batt_status = match b.set_mode(mode.clone()) {
                                     Ok(()) => {
                                         if let Ok(s) = b.read() {
+                                            self.batt_start = Some(s.start);
+                                            self.batt_stop = Some(s.stop);
                                             self.battery_state = Some(s);
                                         }
                                         Some(format!("已切换到 {}", mode.label()))
@@ -296,21 +309,23 @@ impl eframe::App for FanApp {
                         }
                     }
                 });
+                let mut start_val = self.batt_start.unwrap_or(sr.0);
+                let mut stop_val = self.batt_stop.unwrap_or(pr.0);
                 ui.horizontal(|ui| {
                     ui.label("起充:");
-                    ui.add(egui::DragValue::new(&mut self.batt_start).range(sr.0..=sr.1));
+                    ui.add(egui::DragValue::new(&mut start_val).range(sr.0..=sr.1));
                     ui.label("停充:");
-                    ui.add(egui::DragValue::new(&mut self.batt_stop).range(pr.0..=pr.1));
+                    ui.add(egui::DragValue::new(&mut stop_val).range(pr.0..=pr.1));
                     if ui.button("应用阈值").clicked() {
                         if let Some(b) = &self.battery {
-                            self.batt_status = match b
-                                .set_thresholds(self.batt_start, self.batt_stop)
-                            {
+                            self.batt_status = match b.set_thresholds(start_val, stop_val) {
                                 Ok(()) => {
                                     if let Ok(s) = b.read() {
+                                        self.batt_start = Some(s.start);
+                                        self.batt_stop = Some(s.stop);
                                         self.battery_state = Some(s);
                                     }
-                                    Some(format!("已设置 {}-{}%", self.batt_start, self.batt_stop))
+                                    Some(format!("已设置 {start_val}-{stop_val}%"))
                                 }
                                 Err(e) => Some(format!("设置失败: {e}")),
                             };
@@ -394,6 +409,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             install_chinese_font(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(FanApp::new()))
         }),
     )

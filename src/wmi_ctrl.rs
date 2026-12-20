@@ -85,7 +85,6 @@ impl ThermalMode {
             ThermalMode::Quiet,
             ThermalMode::Balanced,
             ThermalMode::Performance,
-            ThermalMode::FullSpeed,
             ThermalMode::GMode,
             ThermalMode::Custom,
         ]

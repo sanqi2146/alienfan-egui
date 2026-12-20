@@ -98,7 +98,10 @@ struct SetAttrOut {
     status: i32,
 }
 
+/// wmi crate's exec_instance_method uses the struct NAME (not object_path)
+/// to fetch the class definition via get_object(). Must match actual WMI class.
 #[derive(Deserialize, Debug)]
+#[serde(rename = "BIOSAttributeInterface")]
 struct Iface {
     #[serde(rename = "__Path")]
     path: String,
