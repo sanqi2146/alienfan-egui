@@ -48,6 +48,15 @@ fn now_ms() -> f64 {
         .as_millis() as f64
 }
 
+/// egui's Frame paints to the content Ui's `min_rect`, not to the allocated
+/// column width. If a card's widgets are narrower than the column, the card
+/// background shrinks and the two columns look uneven. Pin the content Ui's
+/// minimum width to the full available width so every card fills its column.
+fn fill_card_width(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    ui.set_min_width(w);
+}
+
 impl FanApp {
     fn new() -> Self {
         let (ctrl, init_error) = match AwccController::new() {
@@ -200,6 +209,7 @@ impl eframe::App for FanApp {
             ui.columns(2, |cols| {
                 // LEFT: two fan rows
                 theme::card_frame(pal).show(&mut cols[0], |ui| {
+                    fill_card_width(ui);
                     theme::section_heading(ui, "风扇", pal);
                     for i in 0..self.fans.len() {
                         if i > 0 {
@@ -257,6 +267,7 @@ impl eframe::App for FanApp {
                 });
                 // RIGHT: two temperature charts
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
+                    fill_card_width(ui);
                     theme::section_heading(ui, "温度", pal);
                     let w = ui.available_width() - 40.0;
                     for (i, (hist, color, label)) in [
@@ -297,6 +308,7 @@ impl eframe::App for FanApp {
             ui.columns(2, |cols| {
                 // LEFT: power modes + custom curve
                 theme::card_frame(pal).show(&mut cols[0], |ui| {
+                    fill_card_width(ui);
                     ui.set_min_height(158.0);
                     theme::section_heading(ui, "电源模式", pal);
                     let modes: Vec<&str> = ThermalMode::all().iter().map(|m| m.label()).collect();
@@ -337,6 +349,7 @@ impl eframe::App for FanApp {
                 });
                 // RIGHT: battery threshold
                 theme::card_frame(pal).show(&mut cols[1], |ui| {
+                    fill_card_width(ui);
                     ui.set_min_height(158.0);
                     theme::section_heading(ui, "电池阈值", pal);
                     if let Some(err) = &self.battery_error {
