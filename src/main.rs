@@ -11,7 +11,12 @@ struct FanApp {
     init_error: Option<String>,
     last_refresh: Instant,
     temps: Vec<(u32, Option<u32>)>,
-    fans: Vec<(u32, Option<u32>, Option<u32>)>, // id, rpm, percent
+    // id, rpm, percent, boost, max_rpm
+    fans: Vec<(u32, Option<u32>, Option<u32>, Option<u32>, Option<u32>)>,
+    // Cached advanced readings — WMI calls are slow and MUST NOT run in update().
+    power_raw: Option<u32>,
+    tcc: Option<u32>,
+    xmp: Option<u32>,
     selected_mode: ThermalMode,
     mode_status: Option<String>,
     fan_speeds: Vec<u32>,
@@ -29,6 +34,9 @@ impl FanApp {
             last_refresh: Instant::now() - Duration::from_secs(10),
             temps: Vec::new(),
             fans: Vec::new(),
+            power_raw: None,
+            tcc: None,
+            xmp: None,
             selected_mode: ThermalMode::Balanced,
             mode_status: None,
             fan_speeds: Vec::new(),
@@ -45,11 +53,25 @@ impl FanApp {
                 .iter()
                 .map(|id| (*id, ctrl.sensor_temperature(*id)))
                 .collect();
+            // All WMI reads happen here (every 2s), never in update() — otherwise
+            // dragging the window triggers dozens of blocking WMI calls per frame.
+            self.power_raw = ctrl.get_power_raw();
+            self.tcc = ctrl.tcc();
+            self.xmp = ctrl.xmp();
             self.fans = ctrl
                 .info
                 .fan_ids
                 .iter()
-                .map(|id| (*id, ctrl.fan_rpm(*id), ctrl.fan_rpm_percent(*id)))
+                .map(|id| {
+                    let rpm = ctrl.fan_rpm(*id);
+                    let max = ctrl.max_rpm(*id);
+                    let pct = match (rpm, max) {
+                        (Some(r), Some(m)) if m > 0 => Some(((r * 100) / m).min(100)),
+                        _ => ctrl.fan_rpm_percent(*id),
+                    };
+                    let boost = ctrl.fan_boost(*id);
+                    (*id, rpm, pct, boost, max)
+                })
                 .collect();
             if self.fan_speeds.len() != self.fans.len() {
                 self.fan_speeds = vec![0; self.fans.len()];
@@ -100,7 +122,7 @@ impl eframe::App for FanApp {
                 ui.label(format!(
                     "模式表: {} | 当前电源码: 0x{:02X}",
                     if ctrl.ustt { "USTT" } else { "标准" },
-                    ctrl.get_power_raw().unwrap_or(0)
+                    self.power_raw.unwrap_or(0)
                 ));
             }
 
@@ -147,7 +169,7 @@ impl eframe::App for FanApp {
 
             ui.separator();
             ui.label("风扇:");
-            for (i, (id, rpm, percent)) in self.fans.iter().enumerate() {
+            for (i, (id, rpm, percent, boost, max)) in self.fans.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "风扇 {id}: {} RPM / {}%",
@@ -170,63 +192,29 @@ impl eframe::App for FanApp {
                         }
                     }
                 });
+                ui.label(format!(
+                    "  加速档 {} / 最大 {} RPM",
+                    boost.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                    max.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+                ));
             }
 
             ui.separator();
             ui.label("高级控制（来自 AlienFan SDK）:");
-            ui.horizontal(|ui| {
-                ui.label("当前电源码:");
-                ui.label(
-                    self.ctrl
-                        .as_ref()
-                        .and_then(|c| c.get_power_raw())
-                        .map(|v| format!("0x{v:02X}"))
-                        .unwrap_or_else(|| "—".into()),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("TCC (CPU 降压):");
-                ui.label(
-                    self.ctrl
-                        .as_ref()
-                        .and_then(|c| c.tcc())
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "不支持".into()),
-                );
-                if ui.button("读取 TCC").clicked() {
-                    self.last_refresh = Instant::now() - Duration::from_secs(10);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("XMP (内存配置):");
-                ui.label(
-                    self.ctrl
-                        .as_ref()
-                        .and_then(|c| c.xmp())
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "不支持".into()),
-                );
-            });
-            for (id, _) in self.fans.iter().enumerate() {
-                let fan_id = self.fans[id].0;
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "风扇 {fan_id} 加速档: {}",
-                        self.ctrl
-                            .as_ref()
-                            .and_then(|c| c.fan_boost(fan_id))
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".into())
-                    ));
-                    ui.label(format!(
-                        "最大 {} RPM",
-                        self.ctrl
-                            .as_ref()
-                            .and_then(|c| c.max_rpm(fan_id))
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".into())
-                    ));
-                });
+            ui.label(format!(
+                "当前电源码: {} | TCC (CPU 降压): {} | XMP: {}",
+                self.power_raw
+                    .map(|v| format!("0x{v:02X}"))
+                    .unwrap_or_else(|| "—".into()),
+                self.tcc
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "不支持".into()),
+                self.xmp
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "不支持".into()),
+            ));
+            if ui.button("立即刷新读数").clicked() {
+                self.last_refresh = Instant::now() - Duration::from_secs(10);
             }
 
             ui.separator();
