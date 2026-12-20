@@ -91,6 +91,13 @@
 
 **修复**：改用 `raw_query("SELECT __Path FROM AWCCWmiMethodFunction")`，类名完全显式控制，不依赖 crate 内部的类型名推导。
 
+## 静态检查（用户要求"以后先静态检查"，2026-12-20 执行）
+
+- 本地执行 `cargo check --target x86_64-pc-windows-msvc`：**通过**（exit 0，35.88s）。
+- 结果：0 error，6 warning（未使用的常量 `CMD_GET_FAN_SENSORS` 与方法 `set_gmode`/`gmode_status`/`set_tcc`/`set_xmp` 等——均为预留接口，不影响功能）。
+- 第一次尝试用 90s timeout 被 SIGTERM(143) 中断，属依赖首次编译耗时，非代码错误；依赖缓存后重跑通过。
+- 云端 Actions 同步编译 success（run 50607570333, head 52cc58a），与本地静态检查代码一致。
+
 ## 实机校验项（待用户运行后确认）
 
 - G16 7630 的 fan/sensor ID 是否与 tcc-g15 的通用范围（fan 0x31-0x63, sensor 0x01-0x30）吻合
