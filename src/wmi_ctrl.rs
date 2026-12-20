@@ -393,6 +393,12 @@ impl AwccController {
         self.set_fan_boost(fan_id, percent.min(255) as u8)
     }
 
+    /// Restore firmware auto control for a fan.
+    /// AlienFan MonHelper::ResetBoost(): SetFanBoost(fanID, 0) — boost=0 means auto.
+    pub fn reset_fan_boost(&self, fan_id: u32) -> bool {
+        matches!(self.com_call(COM_SET_BOOST, fan_id as u8, 0), Some(0))
+    }
+
     pub fn set_gmode(&self, on: bool) -> bool {
         if !self.info.is_gmode {
             return false;

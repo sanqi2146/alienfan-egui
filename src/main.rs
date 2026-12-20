@@ -228,6 +228,17 @@ impl eframe::App for FanApp {
                             });
                         }
                     }
+                    // Restore firmware auto control (AlienFan ResetBoost: boost=0).
+                    if ui.button("还原").clicked() {
+                        if let Some(ctrl) = &self.ctrl {
+                            let ok = ctrl.reset_fan_boost(*id);
+                            self.mode_status = Some(if ok {
+                                format!("风扇 {id} 已还原为自动")
+                            } else {
+                                format!("风扇 {id} 还原失败")
+                            });
+                        }
+                    }
                 });
                 ui.label(format!(
                     "  加速档 {} / 最大 {} RPM",
