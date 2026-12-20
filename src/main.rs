@@ -2,6 +2,7 @@
 
 mod battery;
 mod theme;
+mod widgets;
 mod wmi_ctrl;
 
 use battery::{BatteryController, BatteryState, ChargeMode};
@@ -178,57 +179,47 @@ impl eframe::App for FanApp {
             }
 
             theme::section_heading(ui, "电源模式");
-            ui.horizontal_wrapped(|ui| {
-                for mode in ThermalMode::all() {
-                    let selected = self.selected_mode == *mode;
-                    if ui.selectable_label(selected, mode.label()).clicked() {
-                        if let Some(ctrl) = &self.ctrl {
-                            let ok = ctrl.set_mode(*mode);
-                            if ok {
-                                // Only move the highlight after the hardware accepted it.
-                                self.selected_mode = *mode;
-                                self.power_raw = ctrl.get_power_raw();
-                                self.mode_status = Some(format!("已切换到: {}", mode.label()));
-                            } else {
-                                self.mode_status = Some(format!(
-                                    "切换失败: {}（可能需要管理员权限或机型不支持）",
-                                    mode.label()
-                                ));
-                            }
-                        }
+            let modes: Vec<(ThermalMode, &'static str)> =
+                ThermalMode::all().iter().map(|m| (*m, m.label())).collect();
+            if let Some(picked) = widgets::mode_buttons(ui, &modes, self.selected_mode) {
+                if let Some(ctrl) = &self.ctrl {
+                    let ok = ctrl.set_mode(picked);
+                    if ok {
+                        // Only move the highlight after the hardware accepted it.
+                        self.selected_mode = picked;
+                        self.power_raw = ctrl.get_power_raw();
+                        self.mode_status = Some(format!("已切换到: {}", picked.label()));
+                    } else {
+                        self.mode_status = Some(format!(
+                            "切换失败: {}（可能需要管理员权限或机型不支持）",
+                            picked.label()
+                        ));
                     }
                 }
-            });
+            }
             if let Some(status) = &self.mode_status {
                 ui.label(status);
             }
 
             theme::section_heading(ui, "温度传感器");
-            egui::Grid::new("temps")
-                .num_columns(2)
-                .striped(true)
-                .show(ui, |ui| {
-                    for (id, temp) in &self.temps {
-                        ui.label(format!("传感器 {id}"));
-                        ui.label(match temp {
-                            Some(t) => format!("{t} °C"),
-                            None => "—".to_string(),
-                        });
-                        ui.end_row();
-                    }
-                });
+            let bar_w = ui.available_width() - 8.0;
+            for (id, temp) in &self.temps {
+                widgets::thermal_bar(ui, bar_w, &format!("传感器 {id}"), *temp);
+            }
 
             theme::section_heading(ui, "风扇");
-            for (i, (id, rpm, percent, boost, max)) in self.fans.iter().enumerate() {
+            // Radial tachometers side by side.
+            let gauge_size =
+                ((ui.available_width() - 12.0) / self.fans.len().max(1) as f32).min(150.0);
+            ui.horizontal(|ui| {
+                for (id, rpm, percent, _boost, max) in &self.fans {
+                    widgets::fan_gauge(ui, gauge_size, &format!("风扇 {id}"), *rpm, *percent, *max);
+                }
+            });
+            // Manual speed controls below the gauges.
+            for (i, (id, _rpm, _percent, boost, max)) in self.fans.iter().enumerate() {
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "风扇 {id}: {} RPM / {}%",
-                        rpm.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                        percent.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
-                    ));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("手动调速:");
                     ui.add(egui::Slider::new(&mut self.fan_speeds[i], 0..=100).suffix("%"));
                     if ui.button("应用").clicked() {
                         if let Some(ctrl) = &self.ctrl {
@@ -253,11 +244,14 @@ impl eframe::App for FanApp {
                         }
                     }
                 });
-                ui.label(format!(
-                    "  加速档 {} / 最大 {} RPM",
-                    boost.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                    max.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
-                ));
+                theme::muted(
+                    ui,
+                    format!(
+                        "风扇 {id} · 加速档 {} / 最大 {} RPM",
+                        boost.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                        max.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
+                    ),
+                );
             }
 
             theme::section_heading(ui, "高级控制");
@@ -289,6 +283,9 @@ impl eframe::App for FanApp {
                     state.start,
                     state.stop
                 ));
+                // Graphical 0-100 charge scale with start/stop markers.
+                let scale_w = ui.available_width() - 8.0;
+                widgets::charge_scale(ui, scale_w, state.start, state.stop);
                 ui.horizontal_wrapped(|ui| {
                     for m in ChargeMode::all() {
                         let mode = ChargeMode::from_str(m);
@@ -389,7 +386,7 @@ fn install_chinese_font(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 720.0])
+            .with_inner_size([600.0, 860.0])
             .with_title("Alienware 风扇控制"),
         ..Default::default()
     };

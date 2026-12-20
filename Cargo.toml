@@ -1,6 +1,6 @@
 [package]
 name = "alienfan-egui"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Alienware/Dell G-series fan and power mode control with egui"
 
@@ -13,8 +13,11 @@ serde = { version = "1", features = ["derive"] }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"] }
 
 [profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
+# Relaxed from fat-LTO/strip per user request (hypothesis: aggressive packing
+# slows cold start). Native code is not runtime-decompressed, but we test the
+# hypothesis rather than dismiss it.
+opt-level = 2
+lto = "thin"
+codegen-units = 8
 panic = "abort"
-strip = true
+strip = false
