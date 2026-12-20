@@ -46,6 +46,30 @@ impl ThermalMode {
             ThermalMode::GMode => 171,
         }
     }
+    /// Reverse-map a raw power code to the mode, using the correct code table.
+    pub fn from_code(code: u32, ustt: bool) -> Option<Self> {
+        let table: &[(ThermalMode, u32)] = if ustt {
+            &[
+                (ThermalMode::Custom, 0),
+                (ThermalMode::Balanced, 160),
+                (ThermalMode::Performance, 161),
+                (ThermalMode::FullSpeed, 164),
+                (ThermalMode::Quiet, 163),
+                (ThermalMode::GMode, 171),
+            ]
+        } else {
+            &[
+                (ThermalMode::Custom, 0),
+                (ThermalMode::Quiet, 150),
+                (ThermalMode::Balanced, 151),
+                (ThermalMode::Performance, 152),
+                (ThermalMode::FullSpeed, 153),
+                (ThermalMode::GMode, 171),
+            ]
+        };
+        table.iter().find(|(_, c)| *c == code).map(|(m, _)| *m)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ThermalMode::Custom => "自定义",

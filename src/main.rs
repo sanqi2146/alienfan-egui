@@ -64,6 +64,13 @@ impl FanApp {
             batt_stop,
             batt_status: None,
         };
+        // Show the ACTUAL current power mode on startup instead of always Balanced.
+        if let Some(ctrl) = &app.ctrl {
+            if let Some(code) = ctrl.get_power_raw() {
+                app.selected_mode =
+                    ThermalMode::from_code(code, ctrl.ustt).unwrap_or(ThermalMode::Balanced);
+            }
+        }
         // Static hardware properties: read ONCE at startup, never in refresh().
         // MaxRPM / TCC / XMP do not change at runtime — re-reading them every 2s
         // was 3 + 2N wasted WMI calls per cycle.
@@ -160,17 +167,19 @@ impl eframe::App for FanApp {
                 for mode in ThermalMode::all() {
                     let selected = self.selected_mode == *mode;
                     if ui.selectable_label(selected, mode.label()).clicked() {
-                        self.selected_mode = *mode;
                         if let Some(ctrl) = &self.ctrl {
                             let ok = ctrl.set_mode(*mode);
-                            self.mode_status = Some(if ok {
-                                format!("已切换到: {}", mode.label())
+                            if ok {
+                                // Only move the highlight after the hardware accepted it.
+                                self.selected_mode = *mode;
+                                self.power_raw = ctrl.get_power_raw();
+                                self.mode_status = Some(format!("已切换到: {}", mode.label()));
                             } else {
-                                format!(
+                                self.mode_status = Some(format!(
                                     "切换失败: {}（可能需要管理员权限或机型不支持）",
                                     mode.label()
-                                )
-                            });
+                                ));
+                            }
                         }
                     }
                 }
