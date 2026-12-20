@@ -91,6 +91,36 @@
 
 **修复**：改用 `raw_query("SELECT __Path FROM AWCCWmiMethodFunction")`，类名完全显式控制，不依赖 crate 内部的类型名推导。
 
+## 实机测试第二轮（用户截图）——发现的三个问题（已修）
+
+### 1. 设备枚举错误：风扇 0 个、传感器 254(0xFE)
+
+**根因（重大 bug）**：我的 `dev_call` 按 **sub 值**分发 WMI 方法，但前辈是按 **com 功能索引**查 `functionID[sysType][com]` 选方法。sub=2 这一个值，在 com=6(setFanBoost)/8(getGMode)/10(getSysID)/11(getFanSensor)/14(getMaxOffset)/17(getXMP) 六处对应**六个不同方法**——按 sub 分发根本分不清。
+
+另外两个常量把索引当成了 sub 码：
+- `getPowerID`：索引 0，实际 sub 码是 `dev_controls[0]=3`（我写成 0）
+- `getFanSensor`：索引 11，实际 sub 码是 `dev_controls[11]=2`（我写成 11）
+
+**修复**：完整照抄两张表：
+- `DEV_CONTROLS[19]` = dev_controls[] 原文
+- `FUNCTION_ID_V0[19]` / `FUNCTION_ID_V1[19]` = functionID[][] 原文
+- `COMMAND_LIST[8]` = commandList[] 原文
+- `com_call(com, arg1, arg2)`：`sub=DEV_CONTROLS[com]`、`method=COMMAND_LIST[FUNCTION_ID[sys][com]]`、`packed=sub|arg1<<8|arg2<<16`
+
+### 2. 静音/性能/全速点了报"机型不支持"
+
+**根因**：当前电源码读到 `0xA0`（USTT_Balanced），System ID=0x0F——这是 **USTT 机型**。我用的是标准码（Quiet=150/Performance=152/FullSpeed=153），USTT 机型要用 USTT 系列（0xA0-0xA5）：
+- Balanced=0xA0(160) / Performance=0xA1(161) / FullSpeed=0xA4(164) / Quiet=0xA3(163)
+
+**修复**：初始化时读当前电源码，落在 0xA0-0xA5 则 `ustt=true`，`set_mode` 用 `ustt_code()`。界面显示"模式表: USTT/标准 + 当前电源码"。
+
+注：均衡/G模式/自定义原本能切——均衡恰好之前 USTT patch 猜中 0xA0，G模式 0xAB 是通用码，自定义 0 通用。
+
+### 3. 每次打开弹黑框
+
+**根因**：Rust 默认 bin 是 console 子系统。
+**修复**：main.rs 首行 `#![windows_subsystem = "windows"]`。
+
 ## 静态检查（用户要求"以后先静态检查"，2026-12-20 执行）
 
 - 本地执行 `cargo check --target x86_64-pc-windows-msvc`：**通过**（exit 0，35.88s）。
