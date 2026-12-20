@@ -321,8 +321,16 @@ impl AwccController {
         matches!(self.call(self.ctrl_method, packed), Some(v) if v == 0)
     }
 
+    /// Unlock manual fan control = SetPower(0) (AlienFan SDK: Unlock()).
+    /// Must be called before manual boost changes take effect.
+    pub fn unlock(&self) -> bool {
+        let packed = 0x01 | ((ThermalMode::Custom.code() & 0xFF) << 8);
+        matches!(self.call(self.ctrl_method, packed), Some(v) if v == 0)
+    }
+
     pub fn set_fan_boost(&self, fan_id: u32, boost: u8) -> bool {
-        // AlienFan: sub=setBoost(2), arg1=fanID, arg2=value
+        // AlienFan: Unlock() first, then sub=setBoost(2), arg1=fanID, arg2=value
+        let _ = self.unlock();
         self.dev_call(DC_SET_BOOST, fan_id as u8, boost).is_some()
     }
 

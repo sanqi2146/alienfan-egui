@@ -61,6 +61,22 @@
 
 **我之前的错误**（已修正）：第一版直接假定 V2 方法集、用固定 ID 范围遍历、无脑调用 TCC/XMP——这是"想当然瞎填"，正是用户指出的问题。现全部按前辈时序实现。
 
+## 第二轮对齐（用户要求"继续读两家前辈，尽量一次成功"）
+
+又从两家源码发现并修复了 4 个细节：
+
+1. **Unlock 时序**（AlienFan SDK `Unlock()`）：手动调速前必须先 `SetPower(0)` 解锁，否则 boost 不生效。`set_fan_boost()` 已加 `unlock()` 前置调用。
+2. **温度垃圾值过滤**（AlienFan `GetTempValue`）：`awt > 150 ? -1 : awt`——AWCC 温度偶尔返回高达 5000°C 的无效值。`sensor_temperature()` 已加 `t <= 150` 过滤。
+3. **Balanced mode patch**（tcc-g15 `ApplyThermalMode`）：部分机型均衡模式需用 USTT(0xA0) 而非 0x97。初始化时试探一次，`set_mode(Balanced)` 用探测到的值。
+4. **G-Mode 两步时序**（AlienFan `SetGMode`）：先 `SetPower(0xab)` 再 `CallWMIMethod(setGMode)`。已实现。
+
+### 已知差异（不强制对齐，标注原因）
+
+- **DoStopAWCC**：AlienFan 启动会按需禁用 AWCC 服务避免冲突（配置项 `awcc_disable`）。本项目**不做**——停服务属于外部副作用，且用户 AWCC 正常在用。若实机发现冲突，再考虑加可选开关。
+- **ESIF/SSD/OHM 额外传感器**：AlienFan 还从 `EsifDeviceInformation`、`MSFT_PhysicalDiskToStorageReliabilityCounter`、OpenHardwareMonitor 读温度。本项目只用 AWCC 传感器——egui 版定位是轻量替代，不接第三方监控源。
+- **Fan curve 自动调速**：AlienFan GUI 有风扇曲线（按温度自动调速）+ `CheckFanOverboost` 后台线程。本项目只提供手动调速 + 模式切换，曲线属二期功能。
+- **AC 供电状态**：AlienFan 读 `GetSystemPowerStatus`。本项目未显示，非核心。
+
 ## 实机校验项（待用户运行后确认）
 
 - G16 7630 的 fan/sensor ID 是否与 tcc-g15 的通用范围（fan 0x31-0x63, sensor 0x01-0x30）吻合
