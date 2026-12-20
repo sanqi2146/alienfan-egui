@@ -5,7 +5,9 @@ edition = "2021"
 description = "Alienware/Dell G-series fan and power mode control with egui"
 
 [dependencies]
-eframe = "0.31"
+# default_fonts off: bundled epaint fonts (~2MB) are dead weight — we load
+# Microsoft YaHei from the system at runtime. glow is required on Windows.
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
 wmi = "0.18"
 serde = { version = "1", features = ["derive"] }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"] }

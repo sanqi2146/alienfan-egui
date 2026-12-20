@@ -331,22 +331,34 @@ fn install_chinese_font(ctx: &egui::Context) {
         r"C:\Windows\Fonts\simsun.ttc",
     ];
     let path = candidates.iter().find(|p| std::path::Path::new(p).exists());
-    let Some(path) = path else { return };
+    let Some(path) = path else {
+        // No system font available — use empty defs so egui still initializes
+        // (text will be tofu, but the app won't crash).
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        return;
+    };
     let Ok(bytes) = std::fs::read(path) else {
+        ctx.set_fonts(egui::FontDefinitions::empty());
         return;
     };
 
-    let mut fonts = egui::FontDefinitions::default();
+    // default_fonts feature is OFF, so FontDefinitions::default() is empty:
+    // we must create the family entries ourselves.
+    let mut fonts = egui::FontDefinitions::empty();
     fonts.font_data.insert(
         "cjk".to_owned(),
         std::sync::Arc::new(egui::FontData::from_owned(bytes)),
     );
-    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        f.insert(0, "cjk".to_owned());
-    }
-    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        f.insert(0, "cjk".to_owned());
-    }
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("cjk".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
     ctx.set_fonts(fonts);
 }
 
