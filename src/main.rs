@@ -76,11 +76,24 @@ impl eframe::App for FanApp {
                     self.refresh();
                 }
                 ui.label(format!(
-                    "风扇 {} 个 / 传感器 {} 个",
+                    "风扇 {} / 传感器 {} / 电源模式 {}",
                     self.fans.len(),
-                    self.temps.len()
+                    self.temps.len(),
+                    self.ctrl
+                        .as_ref()
+                        .map(|c| c.info.power_modes.len())
+                        .unwrap_or(0)
                 ));
             });
+            if let Some(ctrl) = &self.ctrl {
+                ui.label(format!(
+                    "探测: System ID=0x{:02X} | G-Mode={} | TCC={} | XMP={}",
+                    ctrl.info.system_id,
+                    yes_no(ctrl.info.is_gmode),
+                    yes_no(ctrl.info.is_tcc),
+                    yes_no(ctrl.info.is_xmp)
+                ));
+            }
 
             ui.separator();
             ui.label("电源模式:");
@@ -212,6 +225,10 @@ impl eframe::App for FanApp {
 
         ctx.request_repaint_after(Duration::from_secs(2));
     }
+}
+
+fn yes_no(v: bool) -> &'static str {
+    if v { "支持" } else { "不支持" }
 }
 
 fn main() -> eframe::Result<()> {
