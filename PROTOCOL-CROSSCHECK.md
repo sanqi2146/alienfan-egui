@@ -77,6 +77,20 @@
 - **Fan curve 自动调速**：AlienFan GUI 有风扇曲线（按温度自动调速）+ `CheckFanOverboost` 后台线程。本项目只提供手动调速 + 模式切换，曲线属二期功能。
 - **AC 供电状态**：AlienFan 读 `GetSystemPowerStatus`。本项目未显示，非核心。
 
+## 实机测试第一轮（用户截图）发现的两个问题（已修）
+
+### 1. 中文方块（□□□□）
+
+**原因**：egui 内置字体（ProggyClean）不含 CJK 字形。这不是编码问题——C++ 版的 MBCS 问题换技术栈后已不存在，但 egui 默认字体本身没有中文字形。
+
+**修复**：运行时从 `C:\Windows\Fonts\msyh.ttc`（微软雅黑）加载字体到 `FontDefinitions`，Proportional 和 Monospace 都设为首选。不内嵌字体（避免 exe 膨胀 ~20MB）。API 来源：egui 0.31 FontDefinitions 文档。
+
+### 2. `HRESULT Call failed with: 0x80041010`（WBEM_E_INVALID_CLASS）
+
+**原因**：`wmi` crate 的 `query::<T>()` 用 **Rust 结构体名**生成 WQL（`SELECT * FROM AwccInstance`），而实际 WMI 类名是 `AWCCWmiMethodFunction` → 类不存在。
+
+**修复**：改用 `raw_query("SELECT __Path FROM AWCCWmiMethodFunction")`，类名完全显式控制，不依赖 crate 内部的类型名推导。
+
 ## 实机校验项（待用户运行后确认）
 
 - G16 7630 的 fan/sensor ID 是否与 tcc-g15 的通用范围（fan 0x31-0x63, sensor 0x01-0x30）吻合
