@@ -104,7 +104,7 @@ const CMD_SET_THERMAL_CTRL2: &str = "SetThermalControl2";
 const CMD_TCC_CONTROL: &str = "TccControl";
 const CMD_MEMORY_OC: &str = "MemoryOCControl";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub fan_ids: Vec<u32>,
     pub sensor_ids: Vec<u32>,

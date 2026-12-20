@@ -38,11 +38,13 @@ impl FanApp {
     fn refresh(&mut self) {
         if let Some(ctrl) = &self.ctrl {
             self.temps = ctrl
+                .info
                 .sensor_ids
                 .iter()
                 .map(|id| (*id, ctrl.sensor_temperature(*id)))
                 .collect();
             self.fans = ctrl
+                .info
                 .fan_ids
                 .iter()
                 .map(|id| (*id, ctrl.fan_rpm(*id), ctrl.fan_rpm_percent(*id)))
