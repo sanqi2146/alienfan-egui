@@ -117,6 +117,7 @@ const COM_GET_TEMP: usize = 4;
 const COM_GET_POWER: usize = 5;
 const COM_SET_BOOST: usize = 6;
 const COM_SET_POWER: usize = 7;
+const COM_SET_GMODE: usize = 9;
 const COM_GET_SYSID: usize = 10;
 const COM_GET_MAX_TCC: usize = 13;
 const COM_GET_MAX_OFFSET: usize = 14;
@@ -297,12 +298,20 @@ impl AwccController {
 
     // --- Readings ---
     pub fn sensor_temperature(&self, sensor_id: u32) -> Option<u32> {
+        // tcc-g15: sensor ID range 0x01..0x30 (1..48).
+        if !(1..=0x30).contains(&sensor_id) {
+            return None;
+        }
         match self.com_call(COM_GET_TEMP, sensor_id as u8, 0) {
             Some(t) if t <= 150 => Some(t),
             _ => None,
         }
     }
     pub fn fan_rpm(&self, fan_id: u32) -> Option<u32> {
+        // tcc-g15: fan ID range 0x31..0x63 (49..99).
+        if !(0x31..=0x63).contains(&fan_id) {
+            return None;
+        }
         self.com_call(COM_GET_FAN_RPM, fan_id as u8, 0)
     }
     /// Fan speed percentage. Prefer RPM / MaxRPM (always available on this machine);
@@ -341,8 +350,8 @@ impl AwccController {
             mode.code()
         };
         // Use com=7 (setPowerMode) via the correct sysType method table.
-        let packed = 0x01 | ((code & 0xFF) << 8);
-        self.com_call(COM_SET_POWER, code as u8, 0).is_some()
+        // tcc-g15/Sdk: success requires argr == 0, not just any non-error value.
+        matches!(self.com_call(COM_SET_POWER, code as u8, 0), Some(0))
     }
 
     pub fn unlock(&self) -> bool {
@@ -353,7 +362,8 @@ impl AwccController {
         // Do NOT call unlock() here: Unlock = SetPower(Custom) resets ALL fans to
         // defaults, which is why adjusting one fan cleared the other.
         // AlienFan calls Unlock() once when enabling manual control, not per fan.
-        self.com_call(COM_SET_BOOST, fan_id as u8, boost).is_some()
+        // Success requires argr == 0 (tcc-g15: SetAddonSpeedPercent checks ==0).
+        matches!(self.com_call(COM_SET_BOOST, fan_id as u8, boost), Some(0))
     }
     pub fn set_fan_speed(&self, fan_id: u32, percent: u32) -> bool {
         self.set_fan_boost(fan_id, percent.min(255) as u8)
@@ -363,14 +373,22 @@ impl AwccController {
         if !self.info.is_gmode {
             return false;
         }
-        let packed = if on { 0x01 } else { 0x02 };
-        self.call(CMD_GAMESHIFT, packed).is_some()
+        // AlienFan SetGMode: if enabling, first SetPower(0xab), then
+        // CallWMIMethod(setGMode=9, state) -> com_call(9, state, 0).
+        if on {
+            let _ = self.com_call(COM_SET_POWER, 0xAB, 0);
+        }
+        matches!(
+            self.com_call(COM_SET_GMODE, if on { 1 } else { 0 }, 0),
+            Some(0)
+        )
     }
     pub fn gmode_status(&self) -> Option<u32> {
         if !self.info.is_gmode {
             return None;
         }
-        self.call(CMD_GAMESHIFT, 0x02)
+        // AlienFan GetGMode: GetPower(true) == 0xab (not GameShiftStatus).
+        self.get_power_raw().map(|p| if p == 0xAB { 1 } else { 0 })
     }
 
     // --- TCC ---
@@ -385,8 +403,12 @@ impl AwccController {
         if !self.info.is_tcc {
             return false;
         }
+        // AlienFan SetTCC: only apply if (maxTCC - tcc) <= maxOffset.
         let offset = self.info.max_tcc.saturating_sub(tcc as u32);
-        self.com_call(COM_SET_OFFSET, offset as u8, 0).is_some()
+        if offset > self.info.max_offset {
+            return false;
+        }
+        matches!(self.com_call(COM_SET_OFFSET, offset as u8, 0), Some(0))
     }
 
     // --- XMP ---
@@ -400,6 +422,7 @@ impl AwccController {
         if !self.info.is_xmp {
             return false;
         }
-        self.com_call(COM_SET_XMP, value, 0).is_some()
+        // AlienFan SetXMP: success requires argr == 0.
+        matches!(self.com_call(COM_SET_XMP, value, 0), Some(0))
     }
 }

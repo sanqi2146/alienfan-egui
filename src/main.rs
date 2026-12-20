@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod battery;
 mod wmi_ctrl;
 
+use battery::{BatteryController, BatteryState, ChargeMode};
 use eframe::egui;
 use std::time::{Duration, Instant};
 use wmi_ctrl::{AwccController, ThermalMode};
@@ -20,6 +22,13 @@ struct FanApp {
     selected_mode: ThermalMode,
     mode_status: Option<String>,
     fan_speeds: Vec<u32>,
+    // Battery charge threshold (separate WMI namespace, read on demand)
+    battery: Option<BatteryController>,
+    battery_state: Option<BatteryState>,
+    battery_error: Option<String>,
+    batt_start: i32,
+    batt_stop: i32,
+    batt_status: Option<String>,
 }
 
 impl FanApp {
@@ -28,6 +37,14 @@ impl FanApp {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         };
+        let (battery, battery_state, battery_error, batt_start, batt_stop) =
+            match BatteryController::new() {
+                Ok(b) => match b.read() {
+                    Ok(s) => (Some(b), Some(s.clone()), None, s.start, s.stop),
+                    Err(e) => (Some(b), None, Some(e), 50, 80),
+                },
+                Err(e) => (None, None, Some(e), 50, 80),
+            };
         let mut app = FanApp {
             ctrl,
             init_error,
@@ -40,6 +57,12 @@ impl FanApp {
             selected_mode: ThermalMode::Balanced,
             mode_status: None,
             fan_speeds: Vec::new(),
+            battery,
+            battery_state,
+            battery_error,
+            batt_start,
+            batt_stop,
+            batt_status: None,
         };
         // Static hardware properties: read ONCE at startup, never in refresh().
         // MaxRPM / TCC / XMP do not change at runtime — re-reading them every 2s
@@ -220,6 +243,64 @@ impl eframe::App for FanApp {
             ));
             if ui.button("立即刷新读数").clicked() {
                 self.last_refresh = Instant::now() - Duration::from_secs(10);
+            }
+
+            ui.separator();
+            ui.heading("电池充电阈值");
+            if let Some(err) = &self.battery_error {
+                ui.colored_label(egui::Color32::RED, format!("电池接口: {err}"));
+            } else if let Some(state) = self.battery_state.clone() {
+                let sr = state.start_range;
+                let pr = state.stop_range;
+                ui.label(format!(
+                    "当前: {} | 起充 {}% / 停充 {}%",
+                    state.mode.label(),
+                    state.start,
+                    state.stop
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    for m in ChargeMode::all() {
+                        let mode = ChargeMode::from_str(m);
+                        if ui.button(mode.label()).clicked() {
+                            if let Some(b) = &self.battery {
+                                self.batt_status = match b.set_mode(mode.clone()) {
+                                    Ok(()) => {
+                                        if let Ok(s) = b.read() {
+                                            self.battery_state = Some(s);
+                                        }
+                                        Some(format!("已切换到 {}", mode.label()))
+                                    }
+                                    Err(e) => Some(format!("切换失败: {e}")),
+                                };
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("起充:");
+                    ui.add(egui::DragValue::new(&mut self.batt_start).range(sr.0..=sr.1));
+                    ui.label("停充:");
+                    ui.add(egui::DragValue::new(&mut self.batt_stop).range(pr.0..=pr.1));
+                    if ui.button("应用阈值").clicked() {
+                        if let Some(b) = &self.battery {
+                            self.batt_status = match b
+                                .set_thresholds(self.batt_start, self.batt_stop)
+                            {
+                                Ok(()) => {
+                                    if let Ok(s) = b.read() {
+                                        self.battery_state = Some(s);
+                                    }
+                                    Some(format!("已设置 {}-{}%", self.batt_start, self.batt_stop))
+                                }
+                                Err(e) => Some(format!("设置失败: {e}")),
+                            };
+                        }
+                    }
+                });
+                ui.label("规则: 起充 50-95 / 停充 55-100 / 差值 >= 5");
+            }
+            if let Some(status) = &self.batt_status {
+                ui.label(status);
             }
 
             ui.separator();

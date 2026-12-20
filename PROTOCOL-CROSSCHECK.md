@@ -65,7 +65,7 @@
 
 又从两家源码发现并修复了 4 个细节：
 
-1. **Unlock 时序**（AlienFan SDK `Unlock()`）：手动调速前必须先 `SetPower(0)` 解锁，否则 boost 不生效。`set_fan_boost()` 已加 `unlock()` 前置调用。
+1. **Unlock 时序**（AlienFan SDK `Unlock()`）：手动调速前需要 `SetPower(0)` 解锁。**修正**：不能在每次 `set_fan_boost()` 里调 `unlock()`——那会重置所有风扇（用户实测"调一个另一个恢复默认"）。正确做法是切到「自定义」模式时统一解锁（切模式=SetPower(Custom)），单次调速不再重复 unlock。
 2. **温度垃圾值过滤**（AlienFan `GetTempValue`）：`awt > 150 ? -1 : awt`——AWCC 温度偶尔返回高达 5000°C 的无效值。`sensor_temperature()` 已加 `t <= 150` 过滤。
 3. **Balanced mode patch**（tcc-g15 `ApplyThermalMode`）：部分机型均衡模式需用 USTT(0xA0) 而非 0x97。初始化时试探一次，`set_mode(Balanced)` 用探测到的值。
 4. **G-Mode 两步时序**（AlienFan `SetGMode`）：先 `SetPower(0xab)` 再 `CallWMIMethod(setGMode)`。已实现。
