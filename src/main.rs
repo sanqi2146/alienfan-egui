@@ -233,16 +233,46 @@ fn yes_no(v: bool) -> &'static str {
     if v { "支持" } else { "不支持" }
 }
 
+/// egui's built-in font has no CJK glyphs -> tofu boxes.
+/// Load Microsoft YaHei from the Windows system font dir at runtime (no embedding).
+fn install_chinese_font(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ];
+    let path = candidates.iter().find(|p| std::path::Path::new(p).exists());
+    let Some(path) = path else { return };
+    let Ok(bytes) = std::fs::read(path) else { return };
+
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        f.insert(0, "cjk".to_owned());
+    }
+    if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        f.insert(0, "cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 640.0])
+            .with_inner_size([560.0, 720.0])
             .with_title("Alienware 风扇控制"),
         ..Default::default()
     };
     eframe::run_native(
         "Alienware 风扇控制",
         options,
-        Box::new(|_cc| Ok(Box::new(FanApp::new()))),
+        Box::new(|cc| {
+            install_chinese_font(&cc.egui_ctx);
+            Ok(Box::new(FanApp::new()))
+        }),
     )
 }

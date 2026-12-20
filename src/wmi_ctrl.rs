@@ -57,7 +57,11 @@ impl ThermalMode {
     }
 }
 
+/// wmi crate's query::<T>() uses the Rust struct name as the WMI class name.
+/// MUST keep this name == the actual WMI class, otherwise it issues
+/// `SELECT * FROM AwccInstance` -> WBEM_E_INVALID_CLASS (0x80041010).
 #[derive(Deserialize, Debug)]
+#[serde(rename = "AWCCWmiMethodFunction")]
 struct AwccInstance {
     #[serde(rename = "__Path")]
     path: String,
@@ -138,8 +142,11 @@ impl AwccController {
             .get_object("AWCCWmiMethodFunction")
             .map_err(|e| format!("获取 AWCCWmiMethodFunction 类失败: {e}"))?;
 
+        // Use raw_query with explicit WQL so the class name is fully under our control.
+        // query::<T>() derives the class from the Rust type name and would issue
+        // `SELECT * FROM AwccInstance` -> WBEM_E_INVALID_CLASS (0x80041010).
         let instances: Vec<AwccInstance> = con
-            .query()
+            .raw_query("SELECT __Path FROM AWCCWmiMethodFunction")
             .map_err(|e| format!("查询 AWCCWmiMethodFunction 实例失败: {e}"))?;
         let path = instances
             .first()
