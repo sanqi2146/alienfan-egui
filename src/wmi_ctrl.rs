@@ -3,7 +3,7 @@
 //! Protocol doc: https://github.com/AlexIII/tcc-g15/blob/master/WMI-AWCC-doc.md
 
 use serde::{Deserialize, Serialize};
-use wmi::{COMLibrary, WMIConnection};
+use wmi::WMIConnection;
 
 const SENSOR_ID_FIRST: u32 = 0x01;
 const SENSOR_ID_LAST: u32 = 0x30;
@@ -78,8 +78,7 @@ pub struct AwccController {
 
 impl AwccController {
     pub fn new() -> Result<Self, String> {
-        let com = COMLibrary::new().map_err(|e| format!("COM 初始化失败: {e}"))?;
-        let con = WMIConnection::with_namespace_path("root\\WMI", com)
+        let con = WMIConnection::with_namespace_path("root\\WMI")
             .map_err(|e| format!("连接 root\\WMI 失败: {e}"))?;
 
         let instances: Vec<AwccInstance> = con
@@ -193,5 +192,70 @@ impl AwccController {
     // --- Game Shift (G-Mode toggle) ---
     pub fn game_shift(&self, set: bool) -> Option<u32> {
         self.call("GameShiftStatus", if set { 0x01 } else { 0x02 })
+    }
+
+    // ===== alien-tools (AlienFan SDK v2) additions =====
+    // These use a different encoding: arg2 = sub | (arg1<<8) | (arg2<<16)
+    // via the ALIENFAN_INTERFACE union, dispatched through
+    // Thermal_Information / Thermal_Control / TccControl / MemoryOCControl.
+    fn dev_call(&self, method: &str, sub: u8, arg1: u8, arg2: u8) -> Option<u32> {
+        let packed = (sub as u32) | ((arg1 as u32) << 8) | ((arg2 as u32) << 16);
+        self.call(method, packed)
+    }
+
+    /// Get raw power-mode code (e.g. 0x97 balanced / 0x99 performance / 0xAB G-Mode).
+    pub fn get_power_raw(&self) -> Option<u32> {
+        self.dev_call("Thermal_Information", 0x0b, 0, 0)
+    }
+
+    /// Get fan boost level (0-255) — alien-tools dev_control 0x0c.
+    pub fn fan_boost(&self, fan_id: u32) -> Option<u32> {
+        self.dev_call("Thermal_Information", 0x0c, fan_id as u8, 0)
+    }
+
+    /// Set fan boost level (0-255) — alien-tools dev_control 0x02.
+    pub fn set_fan_boost(&self, fan_id: u32, boost: u8) -> bool {
+        matches!(
+            self.dev_call("Thermal_Control", 0x02, fan_id as u8, boost),
+            Some(v) if v >= 0
+        )
+    }
+
+    /// Get max RPM for a fan — alien-tools dev_control 0x09.
+    pub fn max_rpm(&self, fan_id: u32) -> Option<u32> {
+        self.dev_call("Thermal_Information", 0x09, fan_id as u8, 0)
+    }
+
+    /// Get TCC value (CPU undervolt) — alien-tools: maxTCC - currentOffset.
+    pub fn tcc(&self) -> Option<u32> {
+        let max = self.dev_call("TccControl", 0x01, 0, 0)?;
+        let offset = self.dev_call("TccControl", 0x03, 0, 0)?;
+        max.checked_sub(offset)
+    }
+
+    /// Set TCC value — alien-tools: setOffset(maxTCC - tccValue).
+    pub fn set_tcc(&self, tcc: u8) -> bool {
+        let max = match self.dev_call("TccControl", 0x01, 0, 0) {
+            Some(v) => v,
+            None => return false,
+        };
+        let offset = max.saturating_sub(tcc as u32);
+        matches!(
+            self.dev_call("TccControl", 0x04, offset as u8, 0),
+            Some(_)
+        )
+    }
+
+    /// Get XMP (memory profile) — alien-tools dev_control 0x02 on MemoryOCControl.
+    pub fn xmp(&self) -> Option<u32> {
+        self.dev_call("MemoryOCControl", 0x02, 0, 0)
+    }
+
+    /// Set XMP — alien-tools dev_control 0x03.
+    pub fn set_xmp(&self, value: u8) -> bool {
+        matches!(
+            self.dev_call("MemoryOCControl", 0x03, value, 0),
+            Some(_)
+        )
     }
 }

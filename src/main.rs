@@ -148,7 +148,65 @@ impl eframe::App for FanApp {
             }
 
             ui.separator();
+            ui.label("高级控制（来自 AlienFan SDK）:");
+            ui.horizontal(|ui| {
+                ui.label("当前电源码:");
+                ui.label(
+                    self.ctrl
+                        .as_ref()
+                        .and_then(|c| c.get_power_raw())
+                        .map(|v| format!("0x{v:02X}"))
+                        .unwrap_or_else(|| "—".into()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("TCC (CPU 降压):");
+                ui.label(
+                    self.ctrl
+                        .as_ref()
+                        .and_then(|c| c.tcc())
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "不支持".into()),
+                );
+                if ui.button("读取 TCC").clicked() {
+                    self.last_refresh = Instant::now() - Duration::from_secs(10);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("XMP (内存配置):");
+                ui.label(
+                    self.ctrl
+                        .as_ref()
+                        .and_then(|c| c.xmp())
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "不支持".into()),
+                );
+            });
+            for (id, _) in self.fans.iter().enumerate() {
+                let fan_id = self.fans[id].0;
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "风扇 {fan_id} 加速档: {}",
+                        self.ctrl
+                            .as_ref()
+                            .and_then(|c| c.fan_boost(fan_id))
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "—".into())
+                    ));
+                    ui.label(format!(
+                        "最大 {} RPM",
+                        self.ctrl
+                            .as_ref()
+                            .and_then(|c| c.max_rpm(fan_id))
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "—".into())
+                    ));
+                });
+            }
+
+            ui.separator();
             ui.label("说明: 基于 AWCC WMI 接口，与 Alienware Command Center 使用同一通道。");
+            ui.label("核心功能对照 tcc-g15；高级功能对照 alien-tools AlienFan SDK。");
             ui.label("手动调速通常需先切到「自定义」模式才生效。");
         });
 
