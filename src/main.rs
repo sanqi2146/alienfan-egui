@@ -311,27 +311,33 @@ impl eframe::App for FanApp {
                 });
                 let mut start_val = self.batt_start.unwrap_or(sr.0);
                 let mut stop_val = self.batt_stop.unwrap_or(pr.0);
+                let mut apply_clicked = false;
                 ui.horizontal(|ui| {
                     ui.label("起充:");
                     ui.add(egui::DragValue::new(&mut start_val).range(sr.0..=sr.1));
                     ui.label("停充:");
                     ui.add(egui::DragValue::new(&mut stop_val).range(pr.0..=pr.1));
-                    if ui.button("应用阈值").clicked() {
-                        if let Some(b) = &self.battery {
-                            self.batt_status = match b.set_thresholds(start_val, stop_val) {
-                                Ok(()) => {
-                                    if let Ok(s) = b.read() {
-                                        self.batt_start = Some(s.start);
-                                        self.batt_stop = Some(s.stop);
-                                        self.battery_state = Some(s);
-                                    }
-                                    Some(format!("已设置 {start_val}-{stop_val}%"))
-                                }
-                                Err(e) => Some(format!("设置失败: {e}")),
-                            };
-                        }
-                    }
+                    apply_clicked = ui.button("应用阈值").clicked();
                 });
+                // Persist edited values EVERY frame — otherwise the DragValue is rebuilt
+                // from self next frame and the user's edit is lost ("can't adjust").
+                self.batt_start = Some(start_val);
+                self.batt_stop = Some(stop_val);
+                if apply_clicked {
+                    if let Some(b) = &self.battery {
+                        self.batt_status = match b.set_thresholds(start_val, stop_val) {
+                            Ok(()) => {
+                                if let Ok(s) = b.read() {
+                                    self.batt_start = Some(s.start);
+                                    self.batt_stop = Some(s.stop);
+                                    self.battery_state = Some(s);
+                                }
+                                Some(format!("已设置 {start_val}-{stop_val}%"))
+                            }
+                            Err(e) => Some(format!("设置失败: {e}")),
+                        };
+                    }
+                }
                 ui.label("规则: 起充 50-95 / 停充 55-100 / 差值 >= 5");
             }
             if let Some(status) = &self.batt_status {

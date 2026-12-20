@@ -41,7 +41,9 @@ pub fn apply(ctx: &egui::Context) {
     active.corner_radius = egui::CornerRadius::same(4);
 
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    // egui's selectable_label sets fg_stroke = selection.stroke.color when selected.
+    // Must contrast with the ACCENT background -> use dark BG, not ACCENT (invisible).
+    visuals.selection.stroke = Stroke::new(1.0_f32, BG);
     visuals.hyperlink_color = ACCENT;
     visuals.error_fg_color = WARN;
     visuals.warn_fg_color = WARN;
