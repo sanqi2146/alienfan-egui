@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod wmi_ctrl;
 
 use eframe::egui;
@@ -95,6 +97,11 @@ impl eframe::App for FanApp {
                     yes_no(ctrl.info.is_tcc),
                     yes_no(ctrl.info.is_xmp)
                 ));
+                ui.label(format!(
+                    "模式表: {} | 当前电源码: 0x{:02X}",
+                    if ctrl.ustt { "USTT" } else { "标准" },
+                    ctrl.get_power_raw().unwrap_or(0)
+                ));
             }
 
             ui.separator();
@@ -109,7 +116,10 @@ impl eframe::App for FanApp {
                             self.mode_status = Some(if ok {
                                 format!("已切换到: {}", mode.label())
                             } else {
-                                format!("切换失败: {}（可能需要管理员权限或机型不支持）", mode.label())
+                                format!(
+                                    "切换失败: {}（可能需要管理员权限或机型不支持）",
+                                    mode.label()
+                                )
                             });
                         }
                     }
@@ -121,16 +131,19 @@ impl eframe::App for FanApp {
 
             ui.separator();
             ui.label("温度传感器:");
-            egui::Grid::new("temps").num_columns(2).striped(true).show(ui, |ui| {
-                for (id, temp) in &self.temps {
-                    ui.label(format!("传感器 {id}"));
-                    ui.label(match temp {
-                        Some(t) => format!("{t} °C"),
-                        None => "—".to_string(),
-                    });
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("temps")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (id, temp) in &self.temps {
+                        ui.label(format!("传感器 {id}"));
+                        ui.label(match temp {
+                            Some(t) => format!("{t} °C"),
+                            None => "—".to_string(),
+                        });
+                        ui.end_row();
+                    }
+                });
 
             ui.separator();
             ui.label("风扇:");
@@ -144,10 +157,7 @@ impl eframe::App for FanApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("手动调速:");
-                    ui.add(
-                        egui::Slider::new(&mut self.fan_speeds[i], 0..=100)
-                            .suffix("%"),
-                    );
+                    ui.add(egui::Slider::new(&mut self.fan_speeds[i], 0..=100).suffix("%"));
                     if ui.button("应用").clicked() {
                         if let Some(ctrl) = &self.ctrl {
                             let speed = self.fan_speeds[i];
@@ -230,7 +240,11 @@ impl eframe::App for FanApp {
 }
 
 fn yes_no(v: bool) -> &'static str {
-    if v { "支持" } else { "不支持" }
+    if v {
+        "支持"
+    } else {
+        "不支持"
+    }
 }
 
 /// egui's built-in font has no CJK glyphs -> tofu boxes.
@@ -244,7 +258,9 @@ fn install_chinese_font(ctx: &egui::Context) {
     ];
     let path = candidates.iter().find(|p| std::path::Path::new(p).exists());
     let Some(path) = path else { return };
-    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
 
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
