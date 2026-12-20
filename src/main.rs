@@ -41,40 +41,45 @@ impl FanApp {
             mode_status: None,
             fan_speeds: Vec::new(),
         };
+        // Static hardware properties: read ONCE at startup, never in refresh().
+        // MaxRPM / TCC / XMP do not change at runtime — re-reading them every 2s
+        // was 3 + 2N wasted WMI calls per cycle.
+        if let Some(ctrl) = &app.ctrl {
+            app.tcc = ctrl.tcc();
+            app.xmp = ctrl.xmp();
+            app.fans = ctrl
+                .info
+                .fan_ids
+                .iter()
+                .map(|id| (*id, None, None, None, ctrl.max_rpm(*id)))
+                .collect();
+        }
+        app.fan_speeds = vec![0; app.fans.len()];
         app.refresh();
         app
     }
 
     fn refresh(&mut self) {
         if let Some(ctrl) = &self.ctrl {
+            // Only dynamic values here: temperature, RPM, boost, power code.
+            // Static max_rpm/tcc/xmp are kept from startup.
             self.temps = ctrl
                 .info
                 .sensor_ids
                 .iter()
                 .map(|id| (*id, ctrl.sensor_temperature(*id)))
                 .collect();
-            // All WMI reads happen here (every 2s), never in update() — otherwise
-            // dragging the window triggers dozens of blocking WMI calls per frame.
             self.power_raw = ctrl.get_power_raw();
-            self.tcc = ctrl.tcc();
-            self.xmp = ctrl.xmp();
-            self.fans = ctrl
-                .info
-                .fan_ids
-                .iter()
-                .map(|id| {
-                    let rpm = ctrl.fan_rpm(*id);
-                    let max = ctrl.max_rpm(*id);
-                    let pct = match (rpm, max) {
-                        (Some(r), Some(m)) if m > 0 => Some(((r * 100) / m).min(100)),
-                        _ => ctrl.fan_rpm_percent(*id),
-                    };
-                    let boost = ctrl.fan_boost(*id);
-                    (*id, rpm, pct, boost, max)
-                })
-                .collect();
-            if self.fan_speeds.len() != self.fans.len() {
-                self.fan_speeds = vec![0; self.fans.len()];
+            for (id, rpm, pct, boost, max) in self.fans.iter_mut() {
+                let r = ctrl.fan_rpm(*id);
+                let b = ctrl.fan_boost(*id);
+                let pct_val = match (r, *max) {
+                    (Some(v), Some(m)) if m > 0 => Some(((v * 100) / m).min(100)),
+                    _ => None,
+                };
+                *rpm = r;
+                *pct = pct_val;
+                *boost = b;
             }
         }
         self.last_refresh = Instant::now();
