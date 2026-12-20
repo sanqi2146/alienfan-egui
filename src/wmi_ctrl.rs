@@ -288,7 +288,9 @@ impl AwccController {
             method,
             input,
         ) {
-            Ok(out) if out.argr != 0xFFFFFFFF => Some(out.argr),
+            // Firmware returns negative-on-error as u32 (0xFFFFFFFF=-1, 0xFFFFFFFE=-2, ...).
+            // Filter anything that looks like a negative signed int.
+            Ok(out) if (out.argr as i32) >= 0 => Some(out.argr),
             _ => None,
         }
     }
@@ -303,7 +305,14 @@ impl AwccController {
     pub fn fan_rpm(&self, fan_id: u32) -> Option<u32> {
         self.com_call(COM_GET_FAN_RPM, fan_id as u8, 0)
     }
+    /// Fan speed percentage. Prefer RPM / MaxRPM (always available on this machine);
+    /// fall back to the getFanPercent op only if that fails.
     pub fn fan_rpm_percent(&self, fan_id: u32) -> Option<u32> {
+        if let (Some(rpm), Some(max)) = (self.fan_rpm(fan_id), self.max_rpm(fan_id)) {
+            if max > 0 {
+                return Some(((rpm * 100) / max).min(100));
+            }
+        }
         self.com_call(COM_GET_FAN_PERCENT, fan_id as u8, 0)
     }
     pub fn fan_boost(&self, fan_id: u32) -> Option<u32> {
@@ -341,7 +350,9 @@ impl AwccController {
     }
 
     pub fn set_fan_boost(&self, fan_id: u32, boost: u8) -> bool {
-        let _ = self.unlock();
+        // Do NOT call unlock() here: Unlock = SetPower(Custom) resets ALL fans to
+        // defaults, which is why adjusting one fan cleared the other.
+        // AlienFan calls Unlock() once when enabling manual control, not per fan.
         self.com_call(COM_SET_BOOST, fan_id as u8, boost).is_some()
     }
     pub fn set_fan_speed(&self, fan_id: u32, percent: u32) -> bool {
