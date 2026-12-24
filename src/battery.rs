@@ -10,6 +10,17 @@ use wmi::WMIConnection;
 
 const NS: &str = "root\\dcim\\sysman\\biosattributes";
 
+pub const KBD_TIMEOUT_OPTIONS: [(&str, &str); 8] = [
+    ("5s", "5秒"),
+    ("10s", "10秒"),
+    ("15s", "15秒"),
+    ("30s", "30秒"),
+    ("1m", "1分"),
+    ("5m", "5分"),
+    ("15m", "15分"),
+    ("Never", "永不"),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChargeMode {
     Adaptive,
@@ -115,6 +126,8 @@ pub struct BatteryState {
     pub possible_modes: Vec<String>,
     pub start_range: (i32, i32),
     pub stop_range: (i32, i32),
+    pub kbd_timeout_ac: Option<String>,
+    pub kbd_timeout_batt: Option<String>,
 }
 
 pub struct BatteryController {
@@ -142,7 +155,7 @@ impl BatteryController {
     pub fn read(&self) -> Result<BatteryState, String> {
         let enums: Vec<EnumAttr> = self
             .con
-            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute WHERE AttributeName = 'PrimaryBattChargeCfg'")
+            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute WHERE AttributeName = 'PrimaryBattChargeCfg' OR AttributeName = 'KbdBacklightTimeoutAc' OR AttributeName = 'KbdBacklightTimeoutBatt'")
             .map_err(|e| format!("读取枚举属性失败: {e}"))?;
         let ints: Vec<IntAttr> = self
             .con
@@ -155,6 +168,14 @@ impl BatteryController {
             .iter()
             .find(|a| a.name == "PrimaryBattChargeCfg")
             .ok_or("未找到 PrimaryBattChargeCfg")?;
+        let kbd_timeout_ac = enums
+            .iter()
+            .find(|a| a.name == "KbdBacklightTimeoutAc")
+            .map(|a| a.current.clone());
+        let kbd_timeout_batt = enums
+            .iter()
+            .find(|a| a.name == "KbdBacklightTimeoutBatt")
+            .map(|a| a.current.clone());
         let start_attr = ints
             .iter()
             .find(|a| a.name == "CustomChargeStart")
@@ -180,6 +201,8 @@ impl BatteryController {
                 stop_attr.lower.unwrap_or(55),
                 stop_attr.upper.unwrap_or(100),
             ),
+            kbd_timeout_ac,
+            kbd_timeout_batt,
         })
     }
 
@@ -204,6 +227,18 @@ impl BatteryController {
 
     pub fn set_mode(&self, mode: ChargeMode) -> Result<(), String> {
         self.set("PrimaryBattChargeCfg", mode.as_str())
+    }
+
+    pub fn set_kbd_timeout(&self, ac: bool, value: &str) -> Result<(), String> {
+        if !KBD_TIMEOUT_OPTIONS.iter().any(|(raw, _)| *raw == value) {
+            return Err("无效的背光休眠时长".to_string());
+        }
+        let attr = if ac {
+            "KbdBacklightTimeoutAc"
+        } else {
+            "KbdBacklightTimeoutBatt"
+        };
+        self.set(attr, value)
     }
 
     /// Read current battery charge level from root\CIMV2 Win32_Battery.

@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use std::collections::VecDeque;
 
+use crate::lighting::LightEffect;
 use crate::theme::Palette;
 
 pub const RPM_SCALE_MAX: f32 = 5200.0;
@@ -1018,4 +1019,643 @@ pub fn curve_editor(
 
     let hover_coord = active_idx.map(|i| points[i]);
     (changed, hover_coord)
+}
+
+// =========================================================================
+// v1.4.0 Lighting & dual-tab components
+// =========================================================================
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    let mut h = 0.0;
+    if d > 0.0 {
+        if (max - r).abs() < f32::EPSILON {
+            h = (g - b) / d + if g < b { 6.0 } else { 0.0 };
+        } else if (max - g).abs() < f32::EPSILON {
+            h = (b - r) / d + 2.0;
+        } else {
+            h = (r - g) / d + 4.0;
+        }
+        h *= 60.0;
+    }
+    (h, s, max)
+}
+
+#[inline]
+fn rgb_color(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// Recessed dual-tab switcher for the header: 监控 / 灯光.
+pub fn top_tab_bar(ui: &mut egui::Ui, active: usize, p: Palette) -> Option<usize> {
+    let labels = ["监控", "灯光"];
+    let btn_w = 62.0;
+    let btn_h = 24.0;
+    let pad = 3.0;
+    let gap = 3.0;
+    let total_w = pad * 2.0 + btn_w * 2.0 + gap;
+    let total_h = btn_h + pad * 2.0;
+    let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+
+    ui.painter()
+        .rect_filled(rail_rect, CornerRadius::same(8), p.well);
+    ui.painter().rect_stroke(
+        rail_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, p.well_line),
+        StrokeKind::Inside,
+    );
+
+    let mut picked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let x = rail_rect.min.x + pad + (btn_w + gap) * i as f32;
+        let rect = Rect::from_min_size(Pos2::new(x, rail_rect.min.y + pad), Vec2::new(btn_w, btn_h));
+        let resp = ui.interact(rect, ui.id().with(("top_tab", i)), Sense::click());
+        let is_on = i == active;
+        let hovered = resp.hovered();
+        let paint = ui.painter();
+
+        let ind_color = if i == 0 { p.accent } else { p.g_mode };
+        if is_on {
+            paint.rect_filled(rect, CornerRadius::same(6), p.btn_active);
+            paint.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, p.line),
+                StrokeKind::Inside,
+            );
+            let ind = Rect::from_min_max(
+                Pos2::new(rect.min.x + rect.width() * 0.20, rect.max.y - 2.2),
+                Pos2::new(rect.max.x - rect.width() * 0.20, rect.max.y - 0.3),
+            );
+            paint.rect_filled(ind, CornerRadius::same(1), ind_color);
+        } else if hovered {
+            paint.rect_filled(rect, CornerRadius::same(6), p.btn_hover);
+        }
+
+        let fg = if is_on {
+            p.text
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let icon_fg = if is_on { ind_color } else { fg };
+        let font = FontId::proportional(11.5);
+        let galley = paint.layout_no_wrap((*label).to_owned(), font, fg);
+        let group_w = 12.0 + 5.0 + galley.size().x;
+        let sx = rect.center().x - group_w * 0.5;
+        let ic = Pos2::new(sx + 6.0, rect.center().y - 0.5);
+
+        if i == 0 {
+            // Monitor pulse icon
+            let pts = vec![
+                ic + Vec2::new(-5.5, 0.0),
+                ic + Vec2::new(-2.8, 0.0),
+                ic + Vec2::new(-1.0, -4.5),
+                ic + Vec2::new(1.2, 4.5),
+                ic + Vec2::new(2.8, 0.0),
+                ic + Vec2::new(5.5, 0.0),
+            ];
+            paint.add(Shape::line(pts, Stroke::new(1.5_f32, icon_fg)));
+        } else {
+            // Bulb icon
+            paint.circle_stroke(ic + Vec2::new(0.0, -1.2), 3.6, Stroke::new(1.4_f32, icon_fg));
+            paint.line_segment(
+                [ic + Vec2::new(-2.0, 3.2), ic + Vec2::new(2.0, 3.2)],
+                Stroke::new(1.4_f32, icon_fg),
+            );
+            paint.line_segment(
+                [ic + Vec2::new(-1.4, 5.0), ic + Vec2::new(1.4, 5.0)],
+                Stroke::new(1.3_f32, icon_fg),
+            );
+        }
+
+        paint.galley(
+            Pos2::new(sx + 17.0, rect.center().y - galley.size().y * 0.5 - 0.5),
+            galley,
+            fg,
+        );
+        if resp.clicked() {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
+fn draw_effect_icon(paint: &egui::Painter, c: Pos2, idx: usize, color: Color32) {
+    match idx {
+        0 => {
+            // Solid: filled circle
+            paint.circle_filled(c, 4.0, color);
+        }
+        1 => {
+            // Breath: concentric circles
+            paint.circle_stroke(c, 2.5, Stroke::new(1.4_f32, color));
+            paint.circle_stroke(c, 5.0, Stroke::new(1.1_f32, with_alpha(color, 180)));
+        }
+        2 => {
+            // Wave: sine curve
+            let pts: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let t = i as f32 / 10.0;
+                    let x = c.x - 5.2 + t * 10.4;
+                    let y = c.y - (t * std::f32::consts::TAU).sin() * 3.0;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            paint.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+        }
+        3 => {
+            // DualWave: interlocking circles
+            paint.circle_stroke(c + Vec2::new(-2.4, 0.0), 3.3, Stroke::new(1.4_f32, color));
+            paint.circle_stroke(c + Vec2::new(2.4, 0.0), 3.3, Stroke::new(1.4_f32, color));
+        }
+        4 => {
+            // Pulse: heartbeat line
+            let pts = vec![
+                c + Vec2::new(-5.4, 0.0),
+                c + Vec2::new(-2.6, 0.0),
+                c + Vec2::new(-1.0, -4.6),
+                c + Vec2::new(1.2, 4.6),
+                c + Vec2::new(2.6, 0.0),
+                c + Vec2::new(5.4, 0.0),
+            ];
+            paint.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+        }
+        _ => {
+            // Off: power icon
+            paint.add(Shape::line(
+                arc_points(
+                    c,
+                    4.4,
+                    std::f32::consts::PI * 0.28,
+                    -std::f32::consts::PI * 1.28,
+                    18,
+                ),
+                Stroke::new(1.4_f32, color),
+            ));
+            paint.line_segment(
+                [c + Vec2::new(0.0, -5.2), c + Vec2::new(0.0, -0.4)],
+                Stroke::new(1.4_f32, color),
+            );
+        }
+    }
+}
+
+/// Full-width 6-slot lighting effect bar with dynamic colored indicator.
+pub fn effect_mode_bar(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    current: usize,
+    indicator_color: Color32,
+    p: Palette,
+) -> Option<usize> {
+    let n = labels.len();
+    if n == 0 {
+        return None;
+    }
+    let rail_h = 44.0;
+    let total_w = ui.available_width();
+    let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, rail_h), Sense::hover());
+
+    ui.painter()
+        .rect_filled(rail_rect, CornerRadius::same(8), p.well);
+    ui.painter().rect_stroke(
+        rail_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, p.well_line),
+        StrokeKind::Inside,
+    );
+
+    let pad = 4.0;
+    let gap = 4.0;
+    let btn_w = ((rail_rect.width() - pad * 2.0 - gap * (n as f32 - 1.0)) / n as f32).max(40.0);
+    let btn_h = rail_h - pad * 2.0;
+    let mut picked = None;
+
+    for (i, label) in labels.iter().enumerate() {
+        let x = rail_rect.min.x + pad + (btn_w + gap) * i as f32;
+        let rect = Rect::from_min_size(Pos2::new(x, rail_rect.min.y + pad), Vec2::new(btn_w, btn_h));
+        let resp = ui.interact(rect, ui.id().with(("eff_mode", i)), Sense::click());
+        let active = i == current;
+        let hovered = resp.hovered();
+        let paint = ui.painter();
+
+        if active {
+            paint.rect_filled(rect, CornerRadius::same(6), p.btn_active);
+            paint.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, p.line),
+                StrokeKind::Inside,
+            );
+            let ind_rect = Rect::from_min_max(
+                Pos2::new(rect.min.x + rect.width() * 0.16, rect.max.y - 2.4),
+                Pos2::new(rect.max.x - rect.width() * 0.16, rect.max.y - 0.4),
+            );
+            paint.rect_filled(ind_rect, CornerRadius::same(1), indicator_color);
+        } else if hovered {
+            paint.rect_filled(rect, CornerRadius::same(6), p.btn_hover);
+        }
+
+        let icon_color = if active {
+            indicator_color
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let text_color = if active || hovered { p.text } else { p.muted };
+        let font = FontId::proportional(11.5);
+        let galley = paint.layout_no_wrap((*label).to_owned(), font, text_color);
+        let group_w = 12.0 + 5.0 + galley.size().x;
+        let sx = rect.center().x - group_w * 0.5;
+        draw_effect_icon(paint, Pos2::new(sx + 6.0, rect.center().y - 0.5), i, icon_color);
+        paint.galley(
+            Pos2::new(sx + 17.0, rect.center().y - galley.size().y * 0.5 - 0.5),
+            galley,
+            text_color,
+        );
+        if resp.clicked() {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
+/// 2D HSV Saturation × Value gradient picker rendered with egui::Mesh.
+/// Returns `(changed, released)`.
+pub fn hsv_sv_picker(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    h: f32,
+    s: &mut f32,
+    v: &mut f32,
+    p: Palette,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let paint = ui.painter();
+
+    let cols = 12usize;
+    let rows = 8usize;
+    let mut mesh = Mesh::default();
+    for ry in 0..=rows {
+        let vf = 1.0 - (ry as f32 / rows as f32);
+        let y = rect.min.y + rect.height() * (ry as f32 / rows as f32);
+        for cx in 0..=cols {
+            let sf = cx as f32 / cols as f32;
+            let x = rect.min.x + rect.width() * sf;
+            mesh.colored_vertex(Pos2::new(x, y), rgb_color(hsv_to_rgb(h, sf, vf)));
+        }
+    }
+    let stride = (cols + 1) as u32;
+    for ry in 0..rows as u32 {
+        for cx in 0..cols as u32 {
+            let a = ry * stride + cx;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    paint.add(Shape::mesh(mesh));
+    paint.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, p.well_line),
+        StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let ns = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            let nv = (1.0 - (pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            if (*s - ns).abs() > 0.002 || (*v - nv).abs() > 0.002 {
+                *s = ns;
+                *v = nv;
+                changed = true;
+            }
+        }
+    }
+    let released = resp.drag_stopped() || resp.clicked();
+
+    // Reticle
+    let rx = rect.min.x + (*s).clamp(0.0, 1.0) * rect.width();
+    let ry = rect.min.y + (1.0 - (*v).clamp(0.0, 1.0)) * rect.height();
+    let rc = Pos2::new(rx, ry);
+    paint.circle_stroke(rc, 6.0, Stroke::new(2.4_f32, Color32::BLACK));
+    paint.circle_stroke(rc, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+
+    (changed, released)
+}
+
+/// 0..360° rainbow hue slider rendered with a 6-segment egui::Mesh.
+/// Returns `(changed, released)`.
+pub fn hsv_hue_slider(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    h: &mut f32,
+    p: Palette,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let paint = ui.painter();
+
+    let stops = [
+        Color32::from_rgb(255, 0, 0),
+        Color32::from_rgb(255, 255, 0),
+        Color32::from_rgb(0, 255, 0),
+        Color32::from_rgb(0, 255, 255),
+        Color32::from_rgb(0, 0, 255),
+        Color32::from_rgb(255, 0, 255),
+        Color32::from_rgb(255, 0, 0),
+    ];
+    let mut mesh = Mesh::default();
+    for (i, &c) in stops.iter().enumerate() {
+        let x = rect.min.x + rect.width() * (i as f32 / 6.0);
+        mesh.colored_vertex(Pos2::new(x, rect.min.y), c);
+        mesh.colored_vertex(Pos2::new(x, rect.max.y), c);
+    }
+    for i in 0..6u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 2, b + 1, b + 3);
+    }
+    paint.add(Shape::mesh(mesh));
+    paint.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, p.well_line),
+        StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nh = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) * 360.0;
+            if (*h - nh).abs() > 0.2 {
+                *h = nh;
+                changed = true;
+            }
+        }
+    }
+    let released = resp.drag_stopped() || resp.clicked();
+
+    let px = (rect.min.x + ((*h / 360.0).clamp(0.0, 1.0)) * rect.width())
+        .clamp(rect.min.x + 4.0, rect.max.x - 4.0);
+    let thumb = Rect::from_center_size(Pos2::new(px, rect.center().y), Vec2::new(6.0, height - 2.0));
+    paint.rect_filled(thumb, CornerRadius::same(3), Color32::WHITE);
+    paint.rect_stroke(
+        thumb,
+        CornerRadius::same(3),
+        Stroke::new(1.2_f32, with_alpha(Color32::BLACK, 120)),
+        StrokeKind::Inside,
+    );
+
+    (changed, released)
+}
+
+/// Live 4-row minimalist keyboard lighting preview (mirrors the HTML canvas).
+#[allow(clippy::too_many_arguments)]
+pub fn keyboard_preview(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    effect: LightEffect,
+    primary: [u8; 3],
+    secondary: [u8; 3],
+    brightness: u8,
+    speed: u8,
+    time_sec: f64,
+    p: Palette,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let paint = ui.painter();
+    paint.rect_filled(rect, CornerRadius::same(7), p.well);
+    paint.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, p.well_line),
+        StrokeKind::Inside,
+    );
+
+    const ROWS: [&[f32]; 4] = [
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.4],
+        &[1.35, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.05],
+        &[1.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.8],
+        &[1.1, 1.1, 1.1, 4.6, 1.1, 1.1, 1.1, 1.1, 1.1],
+    ];
+
+    let pad_x = 12.0;
+    let pad_y = 14.0;
+    let gap = 4.0;
+    let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let key_h = ((rect.height() - pad_y * 2.0 - gap * 3.0) / 4.0).max(4.0);
+    let base_key = if p.is_dark {
+        Color32::from_rgb(0x1C, 0x22, 0x2F)
+    } else {
+        Color32::from_rgb(0xDC, 0xE2, 0xEC)
+    };
+    let br = if effect == LightEffect::Off {
+        0.0
+    } else {
+        brightness.min(100) as f32 / 100.0
+    };
+    let spd = 0.4 + (speed as f32 / 100.0) * 2.2;
+    let t = (time_sec as f32) * spd;
+
+    for (ry, row) in ROWS.iter().enumerate() {
+        let total_units: f32 = row.iter().sum();
+        let avail_w = (inner_w - gap * (row.len() as f32 - 1.0)).max(1.0);
+        let mut x = rect.min.x + pad_x;
+        let y = rect.min.y + pad_y + ry as f32 * (key_h + gap);
+
+        for &unit in *row {
+            let kw = (unit / total_units) * avail_w;
+            let krect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(kw, key_h));
+            paint.rect_filled(krect, CornerRadius::same(3), base_key);
+
+            let nx = ((x + kw * 0.5) - (rect.min.x + pad_x)) / inner_w;
+            let (mut r, mut g, mut b) = (primary[0] as f32, primary[1] as f32, primary[2] as f32);
+            let amp = match effect {
+                LightEffect::Off => 0.0,
+                LightEffect::Solid => br,
+                LightEffect::Breath => br * (0.22 + 0.78 * (0.5 + 0.5 * (t * 2.0).sin())),
+                LightEffect::Wave => {
+                    let wv = 0.5 + 0.5 * (nx * std::f32::consts::TAU - t * 2.8).sin();
+                    br * (0.28 + 0.72 * wv)
+                }
+                LightEffect::DualWave => {
+                    let mix = 0.5 + 0.5 * (nx * std::f32::consts::PI * 1.8 - t * 2.2).sin();
+                    r = r + (secondary[0] as f32 - r) * mix;
+                    g = g + (secondary[1] as f32 - g) * mix;
+                    b = b + (secondary[2] as f32 - b) * mix;
+                    br * 0.96
+                }
+                LightEffect::Pulse => {
+                    let ph = (t * 0.85).fract();
+                    let d = (ph - 0.16) * 6.5;
+                    let pulse = (-d * d).exp();
+                    br * (0.08 + 0.92 * pulse)
+                }
+            };
+
+            if amp > 0.01 {
+                let c = Color32::from_rgba_unmultiplied(
+                    r.round() as u8,
+                    g.round() as u8,
+                    b.round() as u8,
+                    (amp * 210.0).round().clamp(0.0, 255.0) as u8,
+                );
+                paint.rect_filled(krect, CornerRadius::same(3), c);
+                let hi = Rect::from_min_size(
+                    Pos2::new(krect.min.x + 2.0, krect.min.y + 1.0),
+                    Vec2::new((krect.width() - 4.0).max(0.0), 1.4),
+                );
+                paint.rect_filled(
+                    hi,
+                    CornerRadius::same(1),
+                    with_alpha(Color32::WHITE, (amp * 56.0).round() as u8),
+                );
+            }
+            x += kw + gap;
+        }
+    }
+}
+
+/// 8 quick-select circular color preset dots.
+pub fn preset_color_row(
+    ui: &mut egui::Ui,
+    presets: &[(&'static str, [u8; 3])],
+    current: [u8; 3],
+    p: Palette,
+) -> Option<(&'static str, [u8; 3])> {
+    let n = presets.len();
+    if n == 0 {
+        return None;
+    }
+    let total_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 28.0), Sense::hover());
+    let dot_d = 22.0;
+    let gap = if n > 1 {
+        ((row_rect.width() - dot_d * n as f32) / (n - 1) as f32).max(2.0)
+    } else {
+        0.0
+    };
+    let mut picked = None;
+    for (i, &(name, rgb)) in presets.iter().enumerate() {
+        let cx = row_rect.min.x + dot_d * 0.5 + (dot_d + gap) * i as f32;
+        let cy = row_rect.center().y;
+        let crect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(dot_d + 4.0));
+        let resp = ui.interact(crect, ui.id().with(("preset_dot", i)), Sense::click());
+        let is_match = rgb == current;
+        let paint = ui.painter();
+
+        if is_match {
+            paint.circle_stroke(Pos2::new(cx, cy), dot_d * 0.5 + 3.0, Stroke::new(1.8_f32, p.text));
+        } else if resp.hovered() {
+            paint.circle_stroke(Pos2::new(cx, cy), dot_d * 0.5 + 2.2, Stroke::new(1.2_f32, p.muted));
+        }
+        paint.circle_filled(Pos2::new(cx, cy), dot_d * 0.5, rgb_color(rgb));
+        if resp.clicked() {
+            picked = Some((name, rgb));
+        }
+        let _ = resp.on_hover_text(name);
+    }
+    picked
+}
+
+/// Thick rounded slider for lighting brightness / speed.
+/// Returns `(new_val_if_changed, released)`.
+pub fn lighting_slider(
+    ui: &mut egui::Ui,
+    width: f32,
+    value: u8,
+    min_val: u8,
+    color: Color32,
+    enabled: bool,
+    p: Palette,
+) -> (Option<u8>, bool) {
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), sense);
+    let paint = ui.painter();
+    let track = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.0, rect.center().y - 4.0),
+        Pos2::new(rect.max.x - 2.0, rect.center().y + 4.0),
+    );
+    paint.rect_filled(track, CornerRadius::same(4), p.track);
+    let fill_col = if enabled {
+        color
+    } else {
+        with_alpha(p.faint, 95)
+    };
+    let frac = (value as f32 / 100.0).clamp(0.0, 1.0);
+    let gx = track.min.x + track.width() * frac;
+    if frac > 0.005 {
+        let fill = Rect::from_min_max(track.min, Pos2::new(gx, track.max.y));
+        paint.rect_filled(fill, CornerRadius::same(4), fill_col);
+    }
+    let thumb = Rect::from_center_size(Pos2::new(gx, rect.center().y), Vec2::new(10.0, 18.0));
+    paint.rect_filled(thumb, CornerRadius::same(3), fill_col);
+    paint.rect_stroke(
+        thumb,
+        CornerRadius::same(3),
+        Stroke::new(1.8_f32, p.panel),
+        StrokeKind::Inside,
+    );
+
+    if !enabled {
+        return (None, false);
+    }
+    let mut changed = None;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nv = ((pos.x - track.min.x) / track.width() * 100.0)
+                .round()
+                .clamp(min_val as f32, 100.0) as u8;
+            if nv != value {
+                changed = Some(nv);
+            }
+        }
+    }
+    (changed, resp.drag_stopped() || resp.clicked())
 }

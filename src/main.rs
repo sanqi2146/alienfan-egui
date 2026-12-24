@@ -1,12 +1,14 @@
 #![windows_subsystem = "windows"]
 
 mod battery;
+mod lighting;
 mod theme;
 mod widgets;
 mod wmi_ctrl;
 
-use battery::{BatteryController, BatteryState, ChargeMode};
+use battery::{BatteryController, BatteryState, ChargeMode, KBD_TIMEOUT_OPTIONS};
 use eframe::egui;
+use lighting::{spawn_light_worker, LightCmd, LightConfig, LightEffect, LightMsg};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -27,6 +29,7 @@ const DEFAULT_CURVE: [(f32, f32); 4] = [(30.0, 30.0), (50.0, 55.0), (70.0, 85.0)
 enum BatteryCmd {
     SetMode(ChargeMode),
     SetThresholds(i32, i32),
+    SetKbdTimeout { ac: bool, value: String },
 }
 
 enum BatteryMsg {
@@ -38,6 +41,11 @@ enum BatteryMsg {
     Thresholds {
         start: i32,
         stop: i32,
+        result: Result<(), String>,
+    },
+    KbdTimeout {
+        ac: bool,
+        value: String,
         result: Result<(), String>,
     },
 }
@@ -69,12 +77,29 @@ enum AwccMsg {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Monitor,
+    Lighting,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusTone {
     Normal,
     Accent,
     GMode,
     Warn,
 }
+
+const LIGHT_PRESETS: [(&str, [u8; 3]); 8] = [
+    ("游匣紫", [0xA8, 0x68, 0xFF]),
+    ("极光蓝", [0x5B, 0x8C, 0xFF]),
+    ("翡翠绿", [0x34, 0xD3, 0x99]),
+    ("冰青", [0x38, 0xBD, 0xF8]),
+    ("暖橙", [0xF5, 0x9E, 0x56]),
+    ("珊瑚红", [0xF4, 0x3F, 0x5E]),
+    ("琥珀金", [0xFA, 0xCC, 0x15]),
+    ("纯净白", [0xF8, 0xFA, 0xFC]),
+];
 
 fn now_ms() -> f64 {
     SystemTime::now()
@@ -141,6 +166,14 @@ fn spawn_battery_worker(ctx: egui::Context) -> (mpsc::Sender<BatteryCmd>, mpsc::
                         stop,
                         result,
                     });
+                    ctx.request_repaint();
+                }
+                BatteryCmd::SetKbdTimeout { ac, value } => {
+                    let result = match &ctrl {
+                        Some(b) => b.set_kbd_timeout(ac, &value),
+                        None => Err("BIOS 接口不可用".to_string()),
+                    };
+                    let _ = evt_tx.send(BatteryMsg::KbdTimeout { ac, value, result });
                     ctx.request_repaint();
                 }
             }
@@ -350,11 +383,24 @@ struct FanApp {
     batt_stop: Option<i32>,
 
     // UI state
+    active_tab: ActiveTab,
     dark_mode: bool,
     status_text: Option<String>,
     status_tone: StatusTone,
     viewport_h: f32,
     icon_tex: egui::TextureHandle,
+
+    // Lighting worker & state
+    light_tx: mpsc::Sender<LightCmd>,
+    light_rx: mpsc::Receiver<LightMsg>,
+    light_available: bool,
+    light_error: Option<String>,
+    light_cfg: LightConfig,
+    prev_brightness: u8,
+    color_slot: usize,
+    hsv_slots: [(f32, f32, f32); 2],
+    last_light_send: Instant,
+    start_instant: Instant,
 }
 
 impl FanApp {
@@ -362,7 +408,13 @@ impl FanApp {
         let poll_paused = Arc::new(AtomicBool::new(false));
         let (awcc_tx, awcc_rx) = spawn_awcc_worker(ctx.clone(), Arc::clone(&poll_paused));
         let (battery_tx, battery_rx) = spawn_battery_worker(ctx.clone());
+        let (light_tx, light_rx) = spawn_light_worker(ctx.clone());
         let icon_tex = load_app_icon_texture(ctx);
+        let light_cfg = LightConfig::default();
+        let hsv_slots = [
+            widgets::rgb_to_hsv(light_cfg.primary),
+            widgets::rgb_to_hsv(light_cfg.secondary),
+        ];
 
         FanApp {
             awcc_tx,
@@ -386,11 +438,33 @@ impl FanApp {
             battery_rx,
             batt_start: None,
             batt_stop: None,
+            active_tab: ActiveTab::Monitor,
             dark_mode: true,
             status_text: None,
             status_tone: StatusTone::Normal,
             viewport_h: NORMAL_H,
             icon_tex,
+            light_tx,
+            light_rx,
+            light_available: false,
+            light_error: None,
+            light_cfg,
+            prev_brightness: light_cfg.brightness,
+            color_slot: 0,
+            hsv_slots,
+            last_light_send: Instant::now() - Duration::from_secs(1),
+            start_instant: Instant::now(),
+        }
+    }
+
+    fn send_light_now(&mut self) {
+        let _ = self.light_tx.send(LightCmd::Apply(self.light_cfg));
+        self.last_light_send = Instant::now();
+    }
+
+    fn send_light_throttled(&mut self) {
+        if self.last_light_send.elapsed() >= Duration::from_millis(80) {
+            self.send_light_now();
         }
     }
 
@@ -485,6 +559,49 @@ impl FanApp {
                         self.status_tone = StatusTone::Warn;
                     }
                 },
+                BatteryMsg::KbdTimeout { ac, value, result } => match result {
+                    Ok(()) => {
+                        if let Some(s) = &mut self.battery_state {
+                            if ac {
+                                s.kbd_timeout_ac = Some(value.clone());
+                            } else {
+                                s.kbd_timeout_batt = Some(value.clone());
+                            }
+                        }
+                        let lbl = KBD_TIMEOUT_OPTIONS
+                            .iter()
+                            .find(|(raw, _)| *raw == value.as_str())
+                            .map(|(_, l)| *l)
+                            .unwrap_or(value.as_str());
+                        self.status_text = Some(format!(
+                            "{}休眠：{lbl}",
+                            if ac { "插电" } else { "电池" }
+                        ));
+                        self.status_tone = StatusTone::GMode;
+                    }
+                    Err(e) => {
+                        self.status_text = Some(format!("设置失败: {e}"));
+                        self.status_tone = StatusTone::Warn;
+                    }
+                },
+            }
+        }
+
+        while let Ok(msg) = self.light_rx.try_recv() {
+            match msg {
+                LightMsg::Ready { count } => {
+                    self.light_available = count > 0;
+                    self.light_error = None;
+                }
+                LightMsg::Unavailable(e) => {
+                    self.light_available = false;
+                    self.light_error = Some(e);
+                }
+                LightMsg::Applied(Err(e)) => {
+                    self.status_text = Some(e);
+                    self.status_tone = StatusTone::Warn;
+                }
+                LightMsg::Applied(Ok(())) => {}
             }
         }
     }
@@ -493,16 +610,407 @@ impl FanApp {
         self.status_text = Some(msg.into());
         self.status_tone = tone;
     }
+
+    fn draw_lighting_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        minimized: bool,
+        pal: theme::Palette,
+    ) -> f32 {
+        let primary_col = egui::Color32::from_rgb(
+            self.light_cfg.primary[0],
+            self.light_cfg.primary[1],
+            self.light_cfg.primary[2],
+        );
+        let indicator = if self.light_cfg.effect == LightEffect::Off {
+            pal.faint
+        } else {
+            primary_col
+        };
+
+        // Tier 1: Full-width 6-mode lighting effect bar
+        let hero_resp = theme::card_frame_compact(pal).show(ui, |ui| {
+            fill_card_width(ui);
+            let labels: Vec<&str> = LightEffect::all().iter().map(|e| e.label()).collect();
+            let cur = LightEffect::all()
+                .iter()
+                .position(|e| *e == self.light_cfg.effect)
+                .unwrap_or(0);
+            if let Some(idx) = widgets::effect_mode_bar(ui, &labels, cur, indicator, pal) {
+                let picked = LightEffect::all()[idx];
+                if picked == LightEffect::Off && self.light_cfg.effect != LightEffect::Off {
+                    self.prev_brightness = self.light_cfg.brightness.max(20);
+                } else if picked != LightEffect::Off && self.light_cfg.effect == LightEffect::Off {
+                    self.light_cfg.brightness = self.prev_brightness.max(20);
+                }
+                self.light_cfg.effect = picked;
+                self.send_light_now();
+                self.set_status(format!("灯效：{}", picked.label()), StatusTone::GMode);
+            }
+        });
+        theme::draw_card_top_highlight(ui.painter(), hero_resp.response.rect, pal);
+
+        // Tier 2: Dual color workbench cards
+        let show_dual = self.light_cfg.effect == LightEffect::DualWave;
+        if !show_dual && self.color_slot != 0 {
+            self.color_slot = 0;
+        }
+        let mut left_bot = 0.0f32;
+        let mut right_bot = 0.0f32;
+        let time_sec = self.start_instant.elapsed().as_secs_f64();
+
+        ui.columns(2, |cols| {
+            // Left: Color picker card
+            let lr = theme::card_frame(pal).show(&mut cols[0], |ui| {
+                fill_card_width(ui);
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (bar, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 13.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, 1.5, pal.g_mode);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("色彩调节")
+                            .font(egui::FontId::proportional(12.5))
+                            .color(pal.text)
+                            .strong(),
+                    ));
+                    if show_dual {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for slot in [1usize, 0usize] {
+                                let label = if slot == 0 { "主色" } else { "副色" };
+                                let on = self.color_slot == slot;
+                                let rgb = if slot == 0 {
+                                    self.light_cfg.primary
+                                } else {
+                                    self.light_cfg.secondary
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .font(egui::FontId::proportional(10.5))
+                                        .color(if on { pal.text } else { pal.muted }),
+                                )
+                                .fill(if on { pal.btn_active } else { pal.well })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if on {
+                                        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                    } else {
+                                        pal.well_line
+                                    },
+                                ))
+                                .corner_radius(5.0);
+                                if ui.add(btn).clicked() {
+                                    self.color_slot = slot;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let (mut h, mut s, mut v) = self.hsv_slots[self.color_slot];
+                let w = ui.available_width();
+                let (sv_chg, sv_rel) =
+                    widgets::hsv_sv_picker(ui, w, 112.0, h, &mut s, &mut v, pal);
+                let (h_chg, h_rel) = widgets::hsv_hue_slider(ui, w, 14.0, &mut h, pal);
+                if sv_chg || h_chg {
+                    self.hsv_slots[self.color_slot] = (h, s, v);
+                    let rgb = widgets::hsv_to_rgb(h, s, v);
+                    if self.color_slot == 0 {
+                        self.light_cfg.primary = rgb;
+                    } else {
+                        self.light_cfg.secondary = rgb;
+                    }
+                    if self.light_cfg.effect == LightEffect::Off {
+                        self.light_cfg.effect = LightEffect::Solid;
+                        self.light_cfg.brightness = self.prev_brightness.max(20);
+                    }
+                    self.send_light_throttled();
+                }
+                if sv_rel || h_rel {
+                    self.send_light_now();
+                }
+
+                let cur_rgb = if self.color_slot == 0 {
+                    self.light_cfg.primary
+                } else {
+                    self.light_cfg.secondary
+                };
+                let cur_col = egui::Color32::from_rgb(cur_rgb[0], cur_rgb[1], cur_rgb[2]);
+                ui.horizontal(|ui| {
+                    let (chip, _) =
+                        ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(chip, egui::CornerRadius::same(4), cur_col);
+                    ui.painter().rect_stroke(
+                        chip,
+                        egui::CornerRadius::same(4),
+                        egui::Stroke::new(1.0_f32, pal.line),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format!(
+                            "#{:02X}{:02X}{:02X}",
+                            cur_rgb[0], cur_rgb[1], cur_rgb[2]
+                        ))
+                        .font(egui::FontId::proportional(11.0))
+                        .color(pal.text)
+                        .strong(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(format!(
+                                "R {} · G {} · B {}",
+                                cur_rgb[0], cur_rgb[1], cur_rgb[2]
+                            ))
+                            .font(egui::FontId::proportional(10.0))
+                            .color(pal.faint),
+                        ));
+                    });
+                });
+            });
+            theme::draw_card_top_highlight(cols[0].painter(), lr.response.rect, pal);
+            left_bot = lr.response.rect.bottom();
+
+            // Right: Live keyboard preview & 8 presets
+            let rr = theme::card_frame(pal).show(&mut cols[1], |ui| {
+                fill_card_width(ui);
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (bar, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 13.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, 1.5, pal.accent);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("实时预览")
+                            .font(egui::FontId::proportional(12.5))
+                            .color(pal.text)
+                            .strong(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(self.light_cfg.effect.desc())
+                                .font(egui::FontId::proportional(10.5))
+                                .color(pal.faint),
+                        ));
+                    });
+                });
+
+                let w = ui.available_width();
+                widgets::keyboard_preview(
+                    ui,
+                    w,
+                    112.0,
+                    self.light_cfg.effect,
+                    self.light_cfg.primary,
+                    self.light_cfg.secondary,
+                    self.light_cfg.brightness,
+                    self.light_cfg.speed,
+                    time_sec,
+                    pal,
+                );
+
+                ui.add_space(6.0);
+                let cur_rgb = if self.color_slot == 0 {
+                    self.light_cfg.primary
+                } else {
+                    self.light_cfg.secondary
+                };
+                if let Some((name, rgb)) =
+                    widgets::preset_color_row(ui, &LIGHT_PRESETS, cur_rgb, pal)
+                {
+                    if self.color_slot == 0 {
+                        self.light_cfg.primary = rgb;
+                    } else {
+                        self.light_cfg.secondary = rgb;
+                    }
+                    self.hsv_slots[self.color_slot] = widgets::rgb_to_hsv(rgb);
+                    if self.light_cfg.effect == LightEffect::Off {
+                        self.light_cfg.effect = LightEffect::Solid;
+                        self.light_cfg.brightness = self.prev_brightness.max(20);
+                    }
+                    self.send_light_now();
+                    self.set_status(format!("已应用 {name}"), StatusTone::GMode);
+                }
+            });
+            theme::draw_card_top_highlight(cols[1].painter(), rr.response.rect, pal);
+            right_bot = rr.response.rect.bottom();
+        });
+        let _ = (left_bot, right_bot);
+
+        // Tier 3: Full-width brightness & dynamic speed dock
+        let dock_resp = theme::card_frame(pal).show(ui, |ui| {
+            fill_card_width(ui);
+            ui.columns(2, |cols| {
+                // Brightness (0..=100)
+                let b_pct = if self.light_cfg.effect == LightEffect::Off {
+                    0
+                } else {
+                    self.light_cfg.brightness
+                };
+                cols[0].horizontal(|ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("亮度")
+                            .font(egui::FontId::proportional(11.5))
+                            .color(pal.muted)
+                            .strong(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(format!("{b_pct}%"))
+                                .font(egui::FontId::proportional(11.5))
+                                .color(pal.text)
+                                .strong(),
+                        ));
+                    });
+                });
+                let bw = cols[0].available_width();
+                let (b_chg, b_rel) =
+                    widgets::lighting_slider(&mut cols[0], bw, b_pct, 0, indicator, true, pal);
+                if let Some(nv) = b_chg {
+                    self.light_cfg.brightness = nv;
+                    if nv == 0 {
+                        self.light_cfg.effect = LightEffect::Off;
+                    } else {
+                        self.prev_brightness = nv;
+                        if self.light_cfg.effect == LightEffect::Off {
+                            self.light_cfg.effect = LightEffect::Solid;
+                        }
+                    }
+                    self.send_light_throttled();
+                }
+                if b_rel {
+                    self.send_light_now();
+                }
+
+                // Dynamic speed (1..=100, disabled for Solid / Off)
+                let spd_enabled = self.light_cfg.effect.is_dynamic();
+                cols[1].horizontal(|ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("动态速度")
+                            .font(egui::FontId::proportional(11.5))
+                            .color(if spd_enabled { pal.muted } else { pal.faint })
+                            .strong(),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(format!("{}%", self.light_cfg.speed))
+                                .font(egui::FontId::proportional(11.5))
+                                .color(if spd_enabled { pal.text } else { pal.faint })
+                                .strong(),
+                        ));
+                    });
+                });
+                let sw = cols[1].available_width();
+                let (s_chg, s_rel) = widgets::lighting_slider(
+                    &mut cols[1],
+                    sw,
+                    self.light_cfg.speed,
+                    1,
+                    indicator,
+                    spd_enabled,
+                    pal,
+                );
+                if let Some(nv) = s_chg {
+                    self.light_cfg.speed = nv;
+                    self.send_light_throttled();
+                }
+                if s_rel {
+                    self.send_light_now();
+                }
+            });
+        });
+        theme::draw_card_top_highlight(ui.painter(), dock_resp.response.rect, pal);
+
+        // Tier 4: BIOS keyboard backlight sleep timeout (reuses battery WMI worker)
+        let timeout_resp = theme::card_frame(pal).show(ui, |ui| {
+            fill_card_width(ui);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 13.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, 1.5, pal.warn);
+                ui.add(egui::Label::new(
+                    egui::RichText::new("背光休眠")
+                        .font(egui::FontId::proportional(12.5))
+                        .color(pal.text)
+                        .strong(),
+                ));
+                if self.battery_loading {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new("读取中…")
+                                .font(egui::FontId::proportional(10.5))
+                                .color(pal.faint),
+                        ));
+                    });
+                }
+            });
+
+            if let Some(state) = &self.battery_state {
+                let labels: Vec<&str> = KBD_TIMEOUT_OPTIONS.iter().map(|(_, l)| *l).collect();
+                let cur_ac = state
+                    .kbd_timeout_ac
+                    .as_deref()
+                    .and_then(|v| KBD_TIMEOUT_OPTIONS.iter().position(|(r, _)| *r == v))
+                    .unwrap_or(4);
+                let cur_batt = state
+                    .kbd_timeout_batt
+                    .as_deref()
+                    .and_then(|v| KBD_TIMEOUT_OPTIONS.iter().position(|(r, _)| *r == v))
+                    .unwrap_or(4);
+
+                for (ac, title, cur) in [(true, "插电", cur_ac), (false, "电池", cur_batt)] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [34.0, 24.0],
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(pal.muted),
+                            ),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(idx) = widgets::compact_mode_pills(ui, &labels, cur, pal) {
+                                let val = KBD_TIMEOUT_OPTIONS[idx].0.to_owned();
+                                let _ = self
+                                    .battery_tx
+                                    .send(BatteryCmd::SetKbdTimeout { ac, value: val });
+                            }
+                        });
+                    });
+                }
+            } else if self.battery_error.is_some() {
+                ui.add(egui::Label::new(
+                    egui::RichText::new("BIOS 接口不可用")
+                        .font(egui::FontId::proportional(10.5))
+                        .color(pal.warn),
+                ));
+            }
+        });
+        theme::draw_card_top_highlight(ui.painter(), timeout_resp.response.rect, pal);
+
+        // Animate preview ONLY when lighting tab is active, dynamic mode is selected and window is visible.
+        if self.light_cfg.effect.is_dynamic() && !minimized {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
+        timeout_resp.response.rect.bottom()
+    }
 }
 
 fn draw_header(
     ui: &mut egui::Ui,
     icon_tex: &egui::TextureHandle,
+    active_tab: ActiveTab,
     status_text: Option<&str>,
     status_tone: StatusTone,
     dark_mode: bool,
     pal: theme::Palette,
-) -> bool {
+) -> (Option<ActiveTab>, bool) {
+    let mut picked_tab = None;
     let mut toggle_theme = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -531,7 +1039,7 @@ fn draw_header(
         ui.painter().rect_stroke(
             vrect,
             egui::CornerRadius::same(9),
-            egui::Stroke::new(1.0, pal.line),
+            egui::Stroke::new(1.0_f32, pal.line),
             egui::StrokeKind::Inside,
         );
         ui.painter().galley(
@@ -540,11 +1048,26 @@ fn draw_header(
             pal.muted,
         );
 
+        ui.add_space(18.0);
+        let cur_idx = if active_tab == ActiveTab::Monitor { 0 } else { 1 };
+        if let Some(i) = widgets::top_tab_bar(ui, cur_idx, pal) {
+            picked_tab = Some(if i == 0 {
+                ActiveTab::Monitor
+            } else {
+                ActiveTab::Lighting
+            });
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 7.0;
             if widgets::theme_icon_button(ui, dark_mode, pal) {
                 toggle_theme = true;
             }
+            let default_status = if active_tab == ActiveTab::Monitor {
+                "采样正常"
+            } else {
+                "灯光就绪"
+            };
             let (pill_txt, dot_color, border_color, txt_color) = match status_text {
                 Some(s) => {
                     let c = match status_tone {
@@ -555,14 +1078,14 @@ fn draw_header(
                     };
                     (s, c, c, pal.text)
                 }
-                None => ("后台采样正常", pal.gpu, pal.line, pal.faint),
+                None => (default_status, pal.gpu, pal.line, pal.faint),
             };
             let galley = ui.painter().layout_no_wrap(
                 pill_txt.to_owned(),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(10.5),
                 txt_color,
             );
-            let max_w = 260.0f32;
+            let max_w = 175.0f32;
             let pw = (6.0 + 10.0 + 6.0 + galley.size().x + 10.0).min(max_w);
             let (prect, _) =
                 ui.allocate_exact_size(egui::vec2(pw, 24.0), egui::Sense::hover());
@@ -571,7 +1094,7 @@ fn draw_header(
             ui.painter().rect_stroke(
                 prect,
                 egui::CornerRadius::same(12),
-                egui::Stroke::new(1.0, border_color),
+                egui::Stroke::new(1.0_f32, border_color),
                 egui::StrokeKind::Inside,
             );
             ui.painter()
@@ -583,7 +1106,7 @@ fn draw_header(
             );
         });
     });
-    toggle_theme
+    (picked_tab, toggle_theme)
 }
 
 fn draw_cooling_pod(
@@ -700,14 +1223,25 @@ impl eframe::App for FanApp {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
 
                 // Header
-                if draw_header(
+                let (picked_tab, toggle_theme) = draw_header(
                     ui,
                     &self.icon_tex,
+                    self.active_tab,
                     self.status_text.as_deref(),
                     self.status_tone,
                     self.dark_mode,
                     pal,
-                ) {
+                );
+                if let Some(tab) = picked_tab {
+                    self.active_tab = tab;
+                    if tab == ActiveTab::Lighting && !self.light_available {
+                        if let Some(err) = &self.light_error {
+                            let e = err.clone();
+                            self.set_status(e, StatusTone::Warn);
+                        }
+                    }
+                }
+                if toggle_theme {
                     self.dark_mode = !self.dark_mode;
                     let next_pal = if self.dark_mode {
                         theme::dark()
@@ -725,11 +1259,13 @@ impl eframe::App for FanApp {
                     );
                 }
 
-                if let Some(err) = &self.init_error {
-                    ui.colored_label(pal.warn, format!("初始化失败: {err}"));
-                }
+                let content_bottom = match self.active_tab {
+                    ActiveTab::Monitor => {
+                        if let Some(err) = &self.init_error {
+                            ui.colored_label(pal.warn, format!("初始化失败: {err}"));
+                        }
 
-                // ---- Tier 1: Full-width Hero Performance Mode Deck ----
+                        // ---- Tier 1: Full-width Hero Performance Mode Deck ----
                 let is_gmode = self.selected_mode == ThermalMode::GMode;
                 let hero_frame = if is_gmode {
                     theme::card_frame_gmode(pal)
@@ -972,9 +1508,12 @@ impl eframe::App for FanApp {
                     }
                 });
                 theme::draw_card_top_highlight(ui.painter(), batt_resp.response.rect, pal);
+                batt_resp.response.rect.bottom()
+                    }
+                    ActiveTab::Lighting => self.draw_lighting_page(ui, ctx, minimized, pal),
+                };
 
                 // Fit fixed window height to actual rendered bottom edge + 12pt margin.
-                let content_bottom = batt_resp.response.rect.bottom();
                 let want_h = (content_bottom + 12.0).ceil().clamp(380.0, 780.0);
                 if (want_h - self.viewport_h).abs() >= 2.0 {
                     let old = self.viewport_h;
@@ -1116,7 +1655,15 @@ mod layout_tests {
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
-                    let _ = draw_header(&mut *ui, &icon_tex, None, StatusTone::Normal, true, pal);
+                    let _ = draw_header(
+                        &mut *ui,
+                        &icon_tex,
+                        ActiveTab::Monitor,
+                        None,
+                        StatusTone::Normal,
+                        true,
+                        pal,
+                    );
 
                     let hr = theme::card_frame_compact(pal).show(ui, |ui| {
                         fill_card_width(ui);
