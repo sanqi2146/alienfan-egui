@@ -1214,6 +1214,35 @@ fn draw_effect_icon(paint: &egui::Painter, c: Pos2, idx: usize, color: Color32) 
             ];
             paint.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
         }
+        5 => {
+            // MixPulse: double spike heartbeat
+            let pts = vec![
+                c + Vec2::new(-5.5, 0.0),
+                c + Vec2::new(-3.4, -4.2),
+                c + Vec2::new(-1.6, 4.0),
+                c + Vec2::new(0.0, 0.0),
+                c + Vec2::new(1.6, -4.2),
+                c + Vec2::new(3.4, 4.0),
+                c + Vec2::new(5.5, 0.0),
+            ];
+            paint.add(Shape::line(pts, Stroke::new(1.4_f32, color)));
+        }
+        6 => {
+            // KnightRider: horizontal scan bar with arrows
+            paint.line_segment(
+                [c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)],
+                Stroke::new(1.5_f32, with_alpha(color, 130)),
+            );
+            paint.circle_filled(c, 2.7, color);
+        }
+        7 => {
+            // Laser: sharp directional beam
+            paint.line_segment(
+                [c + Vec2::new(-5.4, 2.4), c + Vec2::new(5.4, -2.4)],
+                Stroke::new(1.8_f32, color),
+            );
+            paint.circle_filled(c + Vec2::new(5.2, -2.3), 1.8, color);
+        }
         _ => {
             // Off: power icon
             paint.add(Shape::line(
@@ -1234,19 +1263,22 @@ fn draw_effect_icon(paint: &egui::Painter, c: Pos2, idx: usize, color: Color32) 
     }
 }
 
-/// Full-width 6-slot lighting effect bar with dynamic colored indicator.
+/// Full-width lighting effect row with optional trailing hardware toggle slot.
+/// Returns `(picked_effect_index, toggle_clicked)`.
 pub fn effect_mode_bar(
     ui: &mut egui::Ui,
     labels: &[&str],
-    current: usize,
+    current: Option<usize>,
+    icon_offset: usize,
     indicator_color: Color32,
+    extra_toggle: Option<(&str, bool, bool)>,
     p: Palette,
-) -> Option<usize> {
-    let n = labels.len();
+) -> (Option<usize>, bool) {
+    let n = labels.len() + usize::from(extra_toggle.is_some());
     if n == 0 {
-        return None;
+        return (None, false);
     }
-    let rail_h = 44.0;
+    let rail_h = 38.0;
     let total_w = ui.available_width();
     let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, rail_h), Sense::hover());
 
@@ -1264,12 +1296,70 @@ pub fn effect_mode_bar(
     let btn_w = ((rail_rect.width() - pad * 2.0 - gap * (n as f32 - 1.0)) / n as f32).max(40.0);
     let btn_h = rail_h - pad * 2.0;
     let mut picked = None;
+    let mut toggle_clicked = false;
+
+    let leading_offset = usize::from(extra_toggle.is_some());
+
+    if let Some((label, is_on, enabled)) = extra_toggle {
+        let x = rail_rect.min.x + pad;
+        let rect = Rect::from_min_size(Pos2::new(x, rail_rect.min.y + pad), Vec2::new(btn_w, btn_h));
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(rect, ui.id().with(("eff_toggle", icon_offset)), sense);
+        let hovered = enabled && resp.hovered();
+        let paint = ui.painter();
+
+        let accent = if !enabled {
+            p.faint
+        } else if is_on {
+            p.gpu
+        } else {
+            p.warn
+        };
+        let bg = if hovered {
+            p.btn_hover
+        } else if enabled {
+            with_alpha(accent, if is_on { 28 } else { 34 })
+        } else {
+            Color32::TRANSPARENT
+        };
+        paint.rect_filled(rect, CornerRadius::same(6), bg);
+        paint.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, with_alpha(accent, if enabled { 130 } else { 60 })),
+            StrokeKind::Inside,
+        );
+
+        let text_color = if enabled { p.text } else { p.faint };
+        let font = FontId::proportional(11.5);
+        let galley = paint.layout_no_wrap(label.to_owned(), font, text_color);
+        let group_w = 10.0 + 5.0 + galley.size().x;
+        let sx = rect.center().x - group_w * 0.5;
+        paint.circle_filled(Pos2::new(sx + 4.0, rect.center().y - 0.5), 3.6, accent);
+        paint.galley(
+            Pos2::new(sx + 13.0, rect.center().y - galley.size().y * 0.5 - 0.5),
+            galley,
+            text_color,
+        );
+        if enabled && resp.clicked() {
+            toggle_clicked = true;
+        }
+    }
 
     for (i, label) in labels.iter().enumerate() {
-        let x = rail_rect.min.x + pad + (btn_w + gap) * i as f32;
+        let slot = i + leading_offset;
+        let x = rail_rect.min.x + pad + (btn_w + gap) * slot as f32;
         let rect = Rect::from_min_size(Pos2::new(x, rail_rect.min.y + pad), Vec2::new(btn_w, btn_h));
-        let resp = ui.interact(rect, ui.id().with(("eff_mode", i)), Sense::click());
-        let active = i == current;
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("eff_mode", icon_offset + i)),
+            Sense::click(),
+        );
+        let active = current == Some(i);
         let hovered = resp.hovered();
         let paint = ui.painter();
 
@@ -1302,7 +1392,12 @@ pub fn effect_mode_bar(
         let galley = paint.layout_no_wrap((*label).to_owned(), font, text_color);
         let group_w = 12.0 + 5.0 + galley.size().x;
         let sx = rect.center().x - group_w * 0.5;
-        draw_effect_icon(paint, Pos2::new(sx + 6.0, rect.center().y - 0.5), i, icon_color);
+        draw_effect_icon(
+            paint,
+            Pos2::new(sx + 6.0, rect.center().y - 0.5),
+            icon_offset + i,
+            icon_color,
+        );
         paint.galley(
             Pos2::new(sx + 17.0, rect.center().y - galley.size().y * 0.5 - 0.5),
             galley,
@@ -1312,7 +1407,8 @@ pub fn effect_mode_bar(
             picked = Some(i);
         }
     }
-    picked
+
+    (picked, toggle_clicked)
 }
 
 /// 2D HSV Saturation × Value gradient picker rendered with egui::Mesh.
@@ -1451,6 +1547,7 @@ pub fn hsv_hue_slider(
 }
 
 /// Live 4-row minimalist keyboard lighting preview (mirrors the HTML canvas).
+/// When `direct_frame` is `Some`, renders live OpenRGB 6x24 per-key colors directly.
 #[allow(clippy::too_many_arguments)]
 pub fn keyboard_preview(
     ui: &mut egui::Ui,
@@ -1462,6 +1559,7 @@ pub fn keyboard_preview(
     brightness: u8,
     speed: u8,
     time_sec: f64,
+    direct_frame: Option<&[[u8; 3]]>,
     p: Palette,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -1512,26 +1610,62 @@ pub fn keyboard_preview(
 
             let nx = ((x + kw * 0.5) - (rect.min.x + pad_x)) / inner_w;
             let (mut r, mut g, mut b) = (primary[0] as f32, primary[1] as f32, primary[2] as f32);
-            let amp = match effect {
-                LightEffect::Off => 0.0,
-                LightEffect::Solid => br,
-                LightEffect::Breath => br * (0.22 + 0.78 * (0.5 + 0.5 * (t * 2.0).sin())),
-                LightEffect::Wave => {
-                    let wv = 0.5 + 0.5 * (nx * std::f32::consts::TAU - t * 2.8).sin();
-                    br * (0.28 + 0.72 * wv)
-                }
-                LightEffect::DualWave => {
-                    let mix = 0.5 + 0.5 * (nx * std::f32::consts::PI * 1.8 - t * 2.2).sin();
-                    r = r + (secondary[0] as f32 - r) * mix;
-                    g = g + (secondary[1] as f32 - g) * mix;
-                    b = b + (secondary[2] as f32 - b) * mix;
-                    br * 0.96
-                }
-                LightEffect::Pulse => {
-                    let ph = (t * 0.85).fract();
-                    let d = (ph - 0.16) * 6.5;
-                    let pulse = (-d * d).exp();
-                    br * (0.08 + 0.92 * pulse)
+            let amp = if let Some(frame) = direct_frame.filter(|f| !f.is_empty()) {
+                let row = (ry + 1).min(5);
+                let col = (nx * 23.0).round().clamp(0.0, 23.0) as usize;
+                let idx = row * 24 + col;
+                let [fr, fg, fb] = frame.get(idx).or_else(|| frame.first()).copied().unwrap_or([0, 0, 0]);
+                r = fr as f32;
+                g = fg as f32;
+                b = fb as f32;
+                (fr.max(fg).max(fb) as f32) / 255.0
+            } else {
+                match effect {
+                    LightEffect::Off => 0.0,
+                    LightEffect::Solid => br,
+                    LightEffect::Breath => br * (0.22 + 0.78 * (0.5 + 0.5 * (t * 2.0).sin())),
+                    LightEffect::Wave => {
+                        let wv = 0.5 + 0.5 * (nx * std::f32::consts::TAU - t * 2.8).sin();
+                        br * (0.28 + 0.72 * wv)
+                    }
+                    LightEffect::DualWave => {
+                        let mix = 0.5 + 0.5 * (nx * std::f32::consts::PI * 1.8 - t * 2.2).sin();
+                        r = r + (secondary[0] as f32 - r) * mix;
+                        g = g + (secondary[1] as f32 - g) * mix;
+                        b = b + (secondary[2] as f32 - b) * mix;
+                        br * 0.96
+                    }
+                    LightEffect::Pulse => {
+                        let ph = (t * 0.85).fract();
+                        let d = (ph - 0.16) * 6.5;
+                        let pulse = (-d * d).exp();
+                        br * (0.08 + 0.92 * pulse)
+                    }
+                    LightEffect::MixPulse => {
+                        let cyc = (t * 0.85) % 2.0;
+                        if cyc >= 1.0 {
+                            r = secondary[0] as f32;
+                            g = secondary[1] as f32;
+                            b = secondary[2] as f32;
+                        }
+                        let ph = cyc.fract();
+                        let d = (ph - 0.18) * 6.0;
+                        let pulse = (-d * d).exp();
+                        br * (0.08 + 0.92 * pulse)
+                    }
+                    LightEffect::KnightRider => {
+                        let ph = (t * 0.55) % 2.0;
+                        let head = if ph < 1.0 { ph } else { 2.0 - ph };
+                        let dist = (nx - head).abs();
+                        let beam = (-dist * dist * 28.0).exp();
+                        br * (0.08 + 0.92 * beam)
+                    }
+                    LightEffect::Laser => {
+                        let head = (t * 1.15).fract();
+                        let dist = (nx - head).abs();
+                        let beam = (-dist * dist * 42.0).exp();
+                        br * (0.05 + 0.95 * beam)
+                    }
                 }
             };
 

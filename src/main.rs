@@ -2,6 +2,8 @@
 
 mod battery;
 mod lighting;
+mod mcp;
+mod openrgb;
 mod theme;
 mod widgets;
 mod wmi_ctrl;
@@ -9,15 +11,17 @@ mod wmi_ctrl;
 use battery::{BatteryController, BatteryState, ChargeMode, KBD_TIMEOUT_OPTIONS};
 use eframe::egui;
 use lighting::{spawn_light_worker, LightCmd, LightConfig, LightEffect, LightMsg};
+use mcp::{spawn_mcp_server, AppDiagSnapshot, McpAction, SharedAppSnapshot};
+use openrgb::{spawn_openrgb_server, OpenRgbEvent, OpenRgbServerHandle};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wmi_ctrl::{AwccController, ThermalMode};
 
 const WIN_W: f32 = 620.0;
 const NORMAL_H: f32 = 476.0;
-const CUSTOM_H: f32 = 658.0;
+const CUSTOM_H: f32 = 700.0;
 const HISTORY_WINDOW_MS: f64 = 95_000.0;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const HOT_TEMP_C: f32 = 85.0;
@@ -30,6 +34,7 @@ enum BatteryCmd {
     SetMode(ChargeMode),
     SetThresholds(i32, i32),
     SetKbdTimeout { ac: bool, value: String },
+    SetKbdIllumination(bool),
 }
 
 enum BatteryMsg {
@@ -48,18 +53,31 @@ enum BatteryMsg {
         value: String,
         result: Result<(), String>,
     },
+    KbdIllumination {
+        on: bool,
+        result: Result<(), String>,
+    },
 }
 
 enum AwccCmd {
     SetMode(ThermalMode),
     SetFanSpeed { fan_id: u32, percent: u32 },
     ResetFanBoost { fan_id: u32 },
+    SetTcc(u8),
+    SetCurve {
+        enabled: bool,
+        points: Vec<(f32, f32)>,
+    },
 }
 
 enum AwccMsg {
     Ready {
         initial_mode: ThermalMode,
         fan_ids: Vec<u32>,
+        tcc_supported: bool,
+        max_tcc: u32,
+        max_offset: u32,
+        initial_tcc: Option<u32>,
     },
     InitError(String),
     Sample {
@@ -73,6 +91,10 @@ enum AwccMsg {
         msg: String,
         tone: StatusTone,
         mode_updated: Option<ThermalMode>,
+    },
+    TccUpdated {
+        tcc: u32,
+        ok: bool,
     },
 }
 
@@ -128,6 +150,44 @@ fn peak_temp(hist: &VecDeque<(f64, f32)>) -> Option<f32> {
         .reduce(f32::max)
 }
 
+/// Piecewise-linear interpolation for custom fan curve (clamped to 0..=100%).
+fn eval_fan_curve(temp: f32, pts: &[(f32, f32)]) -> u32 {
+    if pts.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<(f32, f32)> = pts.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if temp <= sorted[0].0 {
+        return sorted[0].1.round().clamp(0.0, 100.0) as u32;
+    }
+    for win in sorted.windows(2) {
+        let (t0, s0) = win[0];
+        let (t1, s1) = win[1];
+        if temp <= t1 {
+            let span = (t1 - t0).max(1e-3);
+            let frac = ((temp - t0) / span).clamp(0.0, 1.0);
+            return (s0 + (s1 - s0) * frac).round().clamp(0.0, 100.0) as u32;
+        }
+    }
+    sorted.last().unwrap().1.round().clamp(0.0, 100.0) as u32
+}
+
+/// Build 4 evenly-spaced integer TCC target steps from `min_tcc` to `max_tcc`.
+fn tcc_presets(max_tcc: u32, max_offset: u32) -> Vec<u32> {
+    let min_tcc = max_tcc.saturating_sub(max_offset);
+    if min_tcc >= max_tcc {
+        return vec![max_tcc];
+    }
+    let mut out = Vec::with_capacity(4);
+    for i in 0..4u32 {
+        let v = min_tcc + ((max_tcc - min_tcc) * i + 1) / 3;
+        if out.last().copied() != Some(v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Battery WMI reads take ~4.7 s on G16 7630. Keep them off the UI thread.
 fn spawn_battery_worker(ctx: egui::Context) -> (mpsc::Sender<BatteryCmd>, mpsc::Receiver<BatteryMsg>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<BatteryCmd>();
@@ -176,6 +236,14 @@ fn spawn_battery_worker(ctx: egui::Context) -> (mpsc::Sender<BatteryCmd>, mpsc::
                     let _ = evt_tx.send(BatteryMsg::KbdTimeout { ac, value, result });
                     ctx.request_repaint();
                 }
+                BatteryCmd::SetKbdIllumination(on) => {
+                    let result = match &ctrl {
+                        Some(b) => b.set_kbd_illumination(on),
+                        None => Err("BIOS 接口不可用".to_string()),
+                    };
+                    let _ = evt_tx.send(BatteryMsg::KbdIllumination { on, result });
+                    ctx.request_repaint();
+                }
             }
         }
     });
@@ -199,9 +267,17 @@ fn spawn_awcc_worker(
                     .and_then(|code| ThermalMode::from_code(code, c.ustt))
                     .unwrap_or(ThermalMode::Balanced);
                 let fan_ids = c.info.fan_ids.clone();
+                let tcc_supported = c.info.is_tcc;
+                let max_tcc = c.info.max_tcc;
+                let max_offset = c.info.max_offset;
+                let initial_tcc = c.tcc();
                 let _ = evt_tx.send(AwccMsg::Ready {
                     initial_mode,
                     fan_ids,
+                    tcc_supported,
+                    max_tcc,
+                    max_offset,
+                    initial_tcc,
                 });
                 ctx.request_repaint();
                 Some(c)
@@ -213,7 +289,7 @@ fn spawn_awcc_worker(
             }
         };
 
-        let send_sample = |ctrl: &Option<AwccController>| {
+        let send_sample = |ctrl: &Option<AwccController>| -> (Option<f32>, Option<f32>) {
             let ts_ms = now_ms();
             let (cpu_temp, gpu_temp, fan_rpms) = if let Some(c) = ctrl {
                 let cpu = c
@@ -247,14 +323,42 @@ fn spawn_awcc_worker(
                 charge_now,
             });
             ctx.request_repaint();
+            (cpu_temp, gpu_temp)
+        };
+
+        let mut curve_enabled = false;
+        let mut curve_points: Vec<(f32, f32)> = DEFAULT_CURVE.to_vec();
+        let mut last_curve_pct: Option<u32> = None;
+
+        let apply_curve = |ctrl: &Option<AwccController>,
+                           cpu: Option<f32>,
+                           gpu: Option<f32>,
+                           pts: &[(f32, f32)],
+                           last_pct: &mut Option<u32>| {
+            let Some(c) = ctrl else { return };
+            let max_temp = match (cpu, gpu) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let Some(temp) = max_temp else { return };
+            let target = eval_fan_curve(temp, pts);
+            let need = last_pct.map(|p| p.abs_diff(target) >= 2).unwrap_or(true);
+            if need {
+                for &fid in &c.info.fan_ids {
+                    let _ = c.set_fan_speed(fid, target);
+                }
+                *last_pct = Some(target);
+            }
         };
 
         // Initial immediate sample
-        send_sample(&ctrl);
+        let _ = send_sample(&ctrl);
         let mut next_sample = Instant::now() + SAMPLE_INTERVAL;
 
         loop {
-            let wait = if paused.load(Ordering::Relaxed) {
+            let wait = if !curve_enabled && paused.load(Ordering::Relaxed) {
                 Duration::from_millis(250)
             } else {
                 next_sample.saturating_duration_since(Instant::now())
@@ -264,6 +368,10 @@ fn spawn_awcc_worker(
                 Ok(cmd) => {
                     match cmd {
                         AwccCmd::SetMode(mode) => {
+                            if mode != ThermalMode::Custom {
+                                curve_enabled = false;
+                                last_curve_pct = None;
+                            }
                             if let Some(c) = &ctrl {
                                 let ok = c.set_mode(mode);
                                 let tone = if !ok {
@@ -292,6 +400,8 @@ fn spawn_awcc_worker(
                             }
                         }
                         AwccCmd::SetFanSpeed { fan_id, percent } => {
+                            curve_enabled = false;
+                            last_curve_pct = None;
                             if let Some(c) = &ctrl {
                                 let ok = c.set_fan_speed(fan_id, percent);
                                 let msg = if ok {
@@ -311,6 +421,8 @@ fn spawn_awcc_worker(
                             }
                         }
                         AwccCmd::ResetFanBoost { fan_id } => {
+                            curve_enabled = false;
+                            last_curve_pct = None;
                             if let Some(c) = &ctrl {
                                 let ok = c.reset_fan_boost(fan_id);
                                 let msg = if ok {
@@ -325,14 +437,43 @@ fn spawn_awcc_worker(
                                 });
                             }
                         }
+                        AwccCmd::SetTcc(tcc) => {
+                            if let Some(c) = &ctrl {
+                                let ok = c.set_tcc(tcc);
+                                let cur = c.tcc().unwrap_or(tcc as u32);
+                                let _ = evt_tx.send(AwccMsg::TccUpdated { tcc: cur, ok });
+                                let _ = evt_tx.send(AwccMsg::Status {
+                                    msg: if ok {
+                                        format!("温度墙：{cur}°C")
+                                    } else {
+                                        "设置温度墙失败".to_owned()
+                                    },
+                                    tone: if ok { StatusTone::Accent } else { StatusTone::Warn },
+                                    mode_updated: None,
+                                });
+                            }
+                        }
+                        AwccCmd::SetCurve { enabled, points } => {
+                            curve_enabled = enabled;
+                            curve_points = points;
+                            last_curve_pct = None;
+                            if enabled {
+                                let (cpu, gpu) = send_sample(&ctrl);
+                                apply_curve(&ctrl, cpu, gpu, &curve_points, &mut last_curve_pct);
+                                next_sample = Instant::now() + SAMPLE_INTERVAL;
+                            }
+                        }
                     }
                     ctx.request_repaint();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if paused.load(Ordering::Relaxed) {
+                    if !curve_enabled && paused.load(Ordering::Relaxed) {
                         continue;
                     }
-                    send_sample(&ctrl);
+                    let (cpu, gpu) = send_sample(&ctrl);
+                    if curve_enabled {
+                        apply_curve(&ctrl, cpu, gpu, &curve_points, &mut last_curve_pct);
+                    }
                     next_sample = Instant::now() + SAMPLE_INTERVAL;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -371,7 +512,14 @@ struct FanApp {
     // Custom curve editor
     curve_points: Vec<(f32, f32)>,
     curve_dirty: bool,
+    curve_active: bool,
     curve_hover: Option<(f32, f32)>,
+
+    // CPU TCC thermal limit
+    tcc_supported: bool,
+    tcc_max: u32,
+    tcc_max_offset: u32,
+    tcc_current: Option<u32>,
 
     // Battery worker
     battery_state: Option<BatteryState>,
@@ -393,6 +541,7 @@ struct FanApp {
     // Lighting worker & state
     light_tx: mpsc::Sender<LightCmd>,
     light_rx: mpsc::Receiver<LightMsg>,
+    light_diag: lighting::SharedLightDiag,
     light_available: bool,
     light_error: Option<String>,
     light_cfg: LightConfig,
@@ -401,6 +550,17 @@ struct FanApp {
     hsv_slots: [(f32, f32, f32); 2],
     last_light_send: Instant,
     start_instant: Instant,
+
+    // OpenRGB SDK server
+    openrgb_handle: Option<OpenRgbServerHandle>,
+    openrgb_tx: mpsc::Sender<OpenRgbEvent>,
+    openrgb_rx: mpsc::Receiver<OpenRgbEvent>,
+    openrgb_status: String,
+    openrgb_running: bool,
+
+    // MCP diagnostics server
+    app_snap: SharedAppSnapshot,
+    mcp_action_rx: mpsc::Receiver<McpAction>,
 }
 
 impl FanApp {
@@ -408,7 +568,20 @@ impl FanApp {
         let poll_paused = Arc::new(AtomicBool::new(false));
         let (awcc_tx, awcc_rx) = spawn_awcc_worker(ctx.clone(), Arc::clone(&poll_paused));
         let (battery_tx, battery_rx) = spawn_battery_worker(ctx.clone());
-        let (light_tx, light_rx) = spawn_light_worker(ctx.clone());
+        let (light_tx, light_rx, light_diag) = spawn_light_worker(ctx.clone());
+        let (openrgb_tx, openrgb_rx) = mpsc::channel::<OpenRgbEvent>();
+        let app_snap: SharedAppSnapshot = Arc::new(Mutex::new(AppDiagSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            ..Default::default()
+        }));
+        let (mcp_action_tx, mcp_action_rx) = mpsc::channel::<McpAction>();
+        spawn_mcp_server(
+            ctx.clone(),
+            Arc::clone(&app_snap),
+            Arc::clone(&light_diag),
+            light_tx.clone(),
+            mcp_action_tx,
+        );
         let icon_tex = load_app_icon_texture(ctx);
         let light_cfg = LightConfig::default();
         let hsv_slots = [
@@ -430,7 +603,12 @@ impl FanApp {
             charge_now: BatteryController::read_charge_percent(),
             curve_points: DEFAULT_CURVE.to_vec(),
             curve_dirty: false,
+            curve_active: false,
             curve_hover: None,
+            tcc_supported: false,
+            tcc_max: 100,
+            tcc_max_offset: 15,
+            tcc_current: None,
             battery_state: None,
             battery_error: None,
             battery_loading: true,
@@ -446,6 +624,7 @@ impl FanApp {
             icon_tex,
             light_tx,
             light_rx,
+            light_diag,
             light_available: false,
             light_error: None,
             light_cfg,
@@ -454,6 +633,39 @@ impl FanApp {
             hsv_slots,
             last_light_send: Instant::now() - Duration::from_secs(1),
             start_instant: Instant::now(),
+            openrgb_handle: None,
+            openrgb_tx,
+            openrgb_rx,
+            openrgb_status: "未开启".to_owned(),
+            openrgb_running: false,
+            app_snap,
+            mcp_action_rx,
+        }
+    }
+
+    fn sync_app_snap(&self) {
+        if let Ok(mut s) = self.app_snap.lock() {
+            s.mode = format!("{:?}", self.selected_mode);
+            s.cpu_temp = self.cpu_history.back().map(|(_, v)| *v);
+            s.gpu_temp = self.gpu_history.back().map(|(_, v)| *v);
+            s.fans = self.fans.clone();
+            s.tcc_current = self.tcc_current;
+            s.curve_active = self.curve_active;
+            s.kbd_illumination = self.battery_state.as_ref().and_then(|b| b.kbd_illumination);
+            s.kbd_timeout_ac = self
+                .battery_state
+                .as_ref()
+                .and_then(|b| b.kbd_timeout_ac.clone());
+            s.kbd_timeout_batt = self
+                .battery_state
+                .as_ref()
+                .and_then(|b| b.kbd_timeout_batt.clone());
+            s.openrgb_running = self.openrgb_running;
+            s.openrgb_status = self.openrgb_status.clone();
+            s.light_effect = format!("{:?}", self.light_cfg.effect);
+            s.light_primary = self.light_cfg.primary;
+            s.light_brightness = self.light_cfg.brightness;
+            s.light_speed = self.light_cfg.speed;
         }
     }
 
@@ -468,16 +680,24 @@ impl FanApp {
         }
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.awcc_rx.try_recv() {
             match msg {
                 AwccMsg::Ready {
                     initial_mode,
                     fan_ids,
+                    tcc_supported,
+                    max_tcc,
+                    max_offset,
+                    initial_tcc,
                 } => {
                     self.selected_mode = initial_mode;
                     self.fans = fan_ids.into_iter().map(|id| (id, None)).collect();
                     self.fan_speeds = vec![0; self.fans.len()];
+                    self.tcc_supported = tcc_supported;
+                    self.tcc_max = max_tcc;
+                    self.tcc_max_offset = max_offset;
+                    self.tcc_current = initial_tcc;
                     self.awcc_ready = true;
                     self.init_error = None;
                 }
@@ -511,9 +731,17 @@ impl FanApp {
                 } => {
                     if let Some(m) = mode_updated {
                         self.selected_mode = m;
+                        if m != ThermalMode::Custom {
+                            self.curve_active = false;
+                        }
                     }
                     self.status_text = Some(msg);
                     self.status_tone = tone;
+                }
+                AwccMsg::TccUpdated { tcc, ok } => {
+                    if ok {
+                        self.tcc_current = Some(tcc);
+                    }
                 }
             }
         }
@@ -584,6 +812,23 @@ impl FanApp {
                         self.status_tone = StatusTone::Warn;
                     }
                 },
+                BatteryMsg::KbdIllumination { on, result } => match result {
+                    Ok(()) => {
+                        if let Some(s) = &mut self.battery_state {
+                            s.kbd_illumination = Some(on);
+                        }
+                        self.status_text = Some(if on {
+                            "键盘背光已开启".to_owned()
+                        } else {
+                            "键盘背光已关闭".to_owned()
+                        });
+                        self.status_tone = StatusTone::GMode;
+                    }
+                    Err(e) => {
+                        self.status_text = Some(format!("设置失败: {e}"));
+                        self.status_tone = StatusTone::Warn;
+                    }
+                },
             }
         }
 
@@ -604,6 +849,59 @@ impl FanApp {
                 LightMsg::Applied(Ok(())) => {}
             }
         }
+
+        while let Ok(evt) = self.openrgb_rx.try_recv() {
+            match evt {
+                OpenRgbEvent::Listening(port) => {
+                    self.openrgb_running = true;
+                    self.openrgb_status = format!("监听 {port}");
+                }
+                OpenRgbEvent::Connected(name) => {
+                    self.openrgb_running = true;
+                    self.openrgb_status = format!("已连接 · {name}");
+                }
+                OpenRgbEvent::Disconnected => {
+                    if self.openrgb_running {
+                        self.openrgb_status = "监听 6742".to_owned();
+                    }
+                }
+                OpenRgbEvent::Stopped => {
+                    self.openrgb_running = false;
+                    self.openrgb_status = "未开启".to_owned();
+                }
+                OpenRgbEvent::Error(e) => {
+                    self.openrgb_running = false;
+                    self.openrgb_handle = None;
+                    self.openrgb_status = e.clone();
+                    self.status_text = Some(e);
+                    self.status_tone = StatusTone::Warn;
+                }
+            }
+        }
+
+        while let Ok(act) = self.mcp_action_rx.try_recv() {
+            match act {
+                McpAction::SetOpenRgb(want_on) => {
+                    if want_on && !self.openrgb_running {
+                        self.openrgb_handle = Some(spawn_openrgb_server(
+                            ctx.clone(),
+                            self.light_tx.clone(),
+                            self.openrgb_tx.clone(),
+                        ));
+                        self.openrgb_running = true;
+                        self.openrgb_status = "启动中…".to_owned();
+                    } else if !want_on && self.openrgb_running {
+                        if let Some(h) = self.openrgb_handle.take() {
+                            h.stop();
+                        }
+                        self.openrgb_running = false;
+                        self.openrgb_status = "未开启".to_owned();
+                    }
+                }
+            }
+        }
+
+        self.sync_app_snap();
     }
 
     fn set_status(&mut self, msg: impl Into<String>, tone: StatusTone) {
@@ -629,16 +927,62 @@ impl FanApp {
             primary_col
         };
 
-        // Tier 1: Full-width 6-mode lighting effect bar
+        // Tier 1: Full-width 5+5 lighting grid (row 1: 4 effects + BIOS master switch, row 2: 5 effects)
         let hero_resp = theme::card_frame_compact(pal).show(ui, |ui| {
             fill_card_width(ui);
-            let labels: Vec<&str> = LightEffect::all().iter().map(|e| e.label()).collect();
-            let cur = LightEffect::all()
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let all = LightEffect::all();
+            let labels: Vec<&str> = all.iter().map(|e| e.label()).collect();
+            let cur = all
                 .iter()
                 .position(|e| *e == self.light_cfg.effect)
                 .unwrap_or(0);
-            if let Some(idx) = widgets::effect_mode_bar(ui, &labels, cur, indicator, pal) {
-                let picked = LightEffect::all()[idx];
+            let kbd_illum = self
+                .battery_state
+                .as_ref()
+                .and_then(|s| s.kbd_illumination);
+            let master_toggle = match kbd_illum {
+                Some(true) => ("背光开", true, true),
+                Some(false) => ("背光关", false, true),
+                None if self.battery_loading => ("读取中", false, false),
+                None => ("无接口", false, false),
+            };
+            let mut picked_idx = None;
+            let row1_cur = (cur < 4).then_some(cur);
+            let (p1, toggle_hit) = widgets::effect_mode_bar(
+                ui,
+                &labels[..4],
+                row1_cur,
+                0,
+                indicator,
+                Some(master_toggle),
+                pal,
+            );
+            if let Some(i) = p1 {
+                picked_idx = Some(i);
+            }
+            if toggle_hit {
+                if let Some(on) = kbd_illum {
+                    let _ = self
+                        .battery_tx
+                        .send(BatteryCmd::SetKbdIllumination(!on));
+                }
+            }
+            let row2_cur = (cur >= 4).then_some(cur - 4);
+            let (p2, _) = widgets::effect_mode_bar(
+                ui,
+                &labels[4..],
+                row2_cur,
+                4,
+                indicator,
+                None,
+                pal,
+            );
+            if let Some(i) = p2 {
+                picked_idx = Some(4 + i);
+            }
+            if let Some(idx) = picked_idx {
+                let picked = all[idx];
                 if picked == LightEffect::Off && self.light_cfg.effect != LightEffect::Off {
                     self.prev_brightness = self.light_cfg.brightness.max(20);
                 } else if picked != LightEffect::Off && self.light_cfg.effect == LightEffect::Off {
@@ -652,7 +996,7 @@ impl FanApp {
         theme::draw_card_top_highlight(ui.painter(), hero_resp.response.rect, pal);
 
         // Tier 2: Dual color workbench cards
-        let show_dual = self.light_cfg.effect == LightEffect::DualWave;
+        let show_dual = self.light_cfg.effect.is_dual_color();
         if !show_dual && self.color_slot != 0 {
             self.color_slot = 0;
         }
@@ -789,15 +1133,34 @@ impl FanApp {
                             .color(pal.text)
                             .strong(),
                     ));
+                    let direct_frame = self.light_diag.lock().ok().and_then(|d| {
+                        if d.direct_active {
+                            d.last_frame.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    let is_direct = direct_frame.is_some();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(
-                            egui::RichText::new(self.light_cfg.effect.desc())
-                                .font(egui::FontId::proportional(10.5))
-                                .color(pal.faint),
+                            egui::RichText::new(if is_direct {
+                                "OpenRGB 直控"
+                            } else {
+                                self.light_cfg.effect.desc()
+                            })
+                            .font(egui::FontId::proportional(10.5))
+                            .color(if is_direct { pal.gpu } else { pal.faint }),
                         ));
                     });
                 });
 
+                let direct_frame = self.light_diag.lock().ok().and_then(|d| {
+                    if d.direct_active {
+                        d.last_frame.clone()
+                    } else {
+                        None
+                    }
+                });
                 let w = ui.available_width();
                 widgets::keyboard_preview(
                     ui,
@@ -809,6 +1172,7 @@ impl FanApp {
                     self.light_cfg.brightness,
                     self.light_cfg.speed,
                     time_sec,
+                    direct_frame.as_deref(),
                     pal,
                 );
 
@@ -973,12 +1337,16 @@ impl FanApp {
                             ),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(idx) = widgets::compact_mode_pills(ui, &labels, cur, pal) {
-                                let val = KBD_TIMEOUT_OPTIONS[idx].0.to_owned();
-                                let _ = self
-                                    .battery_tx
-                                    .send(BatteryCmd::SetKbdTimeout { ac, value: val });
-                            }
+                            ui.push_id(if ac { "kbd_to_ac" } else { "kbd_to_batt" }, |ui| {
+                                if let Some(idx) =
+                                    widgets::compact_mode_pills(ui, &labels, cur, pal)
+                                {
+                                    let val = KBD_TIMEOUT_OPTIONS[idx].0.to_owned();
+                                    let _ = self
+                                        .battery_tx
+                                        .send(BatteryCmd::SetKbdTimeout { ac, value: val });
+                                }
+                            });
                         });
                     });
                 }
@@ -989,6 +1357,54 @@ impl FanApp {
                         .color(pal.warn),
                 ));
             }
+
+            // OpenRGB SDK Server toggle row
+            let (sep_r, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(sep_r, 0.0, pal.line_soft);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.add(egui::Label::new(
+                    egui::RichText::new("OpenRGB")
+                        .font(egui::FontId::proportional(11.0))
+                        .color(pal.muted)
+                        .strong(),
+                ));
+                ui.add(egui::Label::new(
+                    egui::RichText::new(&self.openrgb_status)
+                        .font(egui::FontId::proportional(10.5))
+                        .color(if self.openrgb_running {
+                            pal.gpu
+                        } else {
+                            pal.faint
+                        }),
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cur = if self.openrgb_running { 0 } else { 1 };
+                    ui.push_id("openrgb_toggle", |ui| {
+                        if let Some(idx) =
+                            widgets::compact_mode_pills(ui, &["开启", "关闭"], cur, pal)
+                        {
+                            let want_on = idx == 0;
+                            if want_on && !self.openrgb_running {
+                                self.openrgb_handle = Some(spawn_openrgb_server(
+                                    ctx.clone(),
+                                    self.light_tx.clone(),
+                                    self.openrgb_tx.clone(),
+                                ));
+                                self.openrgb_running = true;
+                                self.openrgb_status = "启动中…".to_owned();
+                            } else if !want_on && self.openrgb_running {
+                                if let Some(h) = self.openrgb_handle.take() {
+                                    h.stop();
+                                }
+                                self.openrgb_running = false;
+                                self.openrgb_status = "未开启".to_owned();
+                            }
+                        }
+                    });
+                });
+            });
         });
         theme::draw_card_top_highlight(ui.painter(), timeout_resp.response.rect, pal);
 
@@ -1197,7 +1613,7 @@ fn draw_cooling_pod(
 
 impl eframe::App for FanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_messages();
+        self.drain_messages(ctx);
 
         // Pause background WMI polling while minimized or while user is dragging a slider.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -1282,7 +1698,53 @@ impl eframe::App for FanApp {
                     if let Some(idx) = widgets::hero_mode_bar(ui, &modes, current, pal) {
                         let picked = ThermalMode::all()[idx];
                         self.selected_mode = picked;
+                        if picked != ThermalMode::Custom {
+                            self.curve_active = false;
+                        }
                         let _ = self.awcc_tx.send(AwccCmd::SetMode(picked));
+                    }
+
+                    // Compact CPU TCC thermal wall row
+                    if self.tcc_supported {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.add(egui::Label::new(
+                                egui::RichText::new("温度墙")
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(pal.muted),
+                            ));
+                            let cur_txt = self
+                                .tcc_current
+                                .map(|v| format!("{v}°C"))
+                                .unwrap_or_else(|| "--".to_owned());
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(cur_txt)
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(pal.accent)
+                                    .strong(),
+                            ));
+                            let presets = tcc_presets(self.tcc_max, self.tcc_max_offset);
+                            let labels_owned: Vec<String> =
+                                presets.iter().map(|v| format!("{v}°")).collect();
+                            let labels: Vec<&str> =
+                                labels_owned.iter().map(|s| s.as_str()).collect();
+                            let cur_idx = self
+                                .tcc_current
+                                .and_then(|c| presets.iter().position(|&p| p == c))
+                                .unwrap_or(presets.len().saturating_sub(1));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.push_id("tcc_pills", |ui| {
+                                    if let Some(idx) =
+                                        widgets::compact_mode_pills(ui, &labels, cur_idx, pal)
+                                    {
+                                        let target = presets[idx] as u8;
+                                        self.tcc_current = Some(target as u32);
+                                        let _ = self.awcc_tx.send(AwccCmd::SetTcc(target));
+                                    }
+                                });
+                            });
+                        });
                     }
 
                     // Full-width custom curve editor drawer
@@ -1334,23 +1796,58 @@ impl eframe::App for FanApp {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
+                                let apply_label = if self.curve_active {
+                                    "更新曲线"
+                                } else {
+                                    "启用曲线"
+                                };
+                                let can_apply = self.curve_dirty || !self.curve_active;
                                 let save_btn = egui::Button::new(
-                                    egui::RichText::new("保存曲线")
+                                    egui::RichText::new(apply_label)
                                         .font(egui::FontId::proportional(11.0))
                                         .color(egui::Color32::WHITE),
                                 )
-                                .fill(if self.curve_dirty {
-                                    pal.accent
-                                } else {
-                                    pal.track
-                                })
+                                .fill(if can_apply { pal.accent } else { pal.track })
                                 .corner_radius(6.0);
+                                if ui.add_enabled(can_apply, save_btn).clicked() {
+                                    self.curve_dirty = false;
+                                    self.curve_active = true;
+                                    let _ = self.awcc_tx.send(AwccCmd::SetCurve {
+                                        enabled: true,
+                                        points: self.curve_points.clone(),
+                                    });
+                                    self.set_status("自定义风扇曲线已启用", StatusTone::Accent);
+                                }
                                 if ui
-                                    .add_enabled(self.curve_dirty, save_btn)
+                                    .add_enabled(
+                                        self.curve_active,
+                                        egui::Button::new(
+                                            egui::RichText::new("停用曲线")
+                                                .font(egui::FontId::proportional(11.0))
+                                                .color(if self.curve_active {
+                                                    pal.warn
+                                                } else {
+                                                    pal.faint
+                                                }),
+                                        )
+                                        .fill(pal.panel)
+                                        .corner_radius(6.0),
+                                    )
                                     .clicked()
                                 {
-                                    self.curve_dirty = false;
-                                    self.set_status("自定义风扇曲线已保存", StatusTone::Accent);
+                                    self.curve_active = false;
+                                    let _ = self.awcc_tx.send(AwccCmd::SetCurve {
+                                        enabled: false,
+                                        points: self.curve_points.clone(),
+                                    });
+                                    let fan_ids: Vec<u32> =
+                                        self.fans.iter().map(|(id, _)| *id).collect();
+                                    for fid in fan_ids {
+                                        let _ = self
+                                            .awcc_tx
+                                            .send(AwccCmd::ResetFanBoost { fan_id: fid });
+                                    }
+                                    self.set_status("已停用曲线，还原自动", StatusTone::Normal);
                                 }
                                 if ui
                                     .add(
@@ -1371,15 +1868,17 @@ impl eframe::App for FanApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let note = if self.curve_dirty {
-                                            "有未保存更改"
+                                        let (note, nc) = if self.curve_dirty {
+                                            ("有未保存更改", pal.warn)
+                                        } else if self.curve_active {
+                                            ("自动温控中", pal.gpu)
                                         } else {
-                                            "已同步"
+                                            ("未启用", pal.faint)
                                         };
                                         ui.add(egui::Label::new(
                                             egui::RichText::new(note)
                                                 .font(egui::FontId::proportional(10.5))
-                                                .color(pal.faint),
+                                                .color(nc),
                                         ));
                                     },
                                 );
@@ -1409,11 +1908,13 @@ impl eframe::App for FanApp {
                     }
                     if let Some(fid) = cpu_fan_id {
                         if cpu_reset {
+                            self.curve_active = false;
                             if let Some(s) = self.fan_speeds.first_mut() {
                                 *s = 0;
                             }
                             let _ = self.awcc_tx.send(AwccCmd::ResetFanBoost { fan_id: fid });
                         } else if cpu_commit {
+                            self.curve_active = false;
                             let _ = self.awcc_tx.send(AwccCmd::SetFanSpeed {
                                 fan_id: fid,
                                 percent: cpu_speed,
@@ -1439,11 +1940,13 @@ impl eframe::App for FanApp {
                     }
                     if let Some(fid) = gpu_fan_id {
                         if gpu_reset {
+                            self.curve_active = false;
                             if let Some(s) = self.fan_speeds.get_mut(1) {
                                 *s = 0;
                             }
                             let _ = self.awcc_tx.send(AwccCmd::ResetFanBoost { fan_id: fid });
                         } else if gpu_commit {
+                            self.curve_active = false;
                             let _ = self.awcc_tx.send(AwccCmd::SetFanSpeed {
                                 fan_id: fid,
                                 percent: gpu_speed,
@@ -1882,5 +2385,26 @@ mod layout_tests {
         assert!(!log[2].2, "must not commit while still dragging");
         assert!(commit.2, "release should commit: {commit:?}");
         assert_eq!(commit.0, drag_state.0);
+    }
+
+    #[test]
+    fn fan_curve_interpolation_and_bounds() {
+        let pts = [(30.0, 20.0), (60.0, 50.0), (90.0, 100.0)];
+        assert_eq!(eval_fan_curve(10.0, &pts), 20);
+        assert_eq!(eval_fan_curve(30.0, &pts), 20);
+        assert_eq!(eval_fan_curve(45.0, &pts), 35);
+        assert_eq!(eval_fan_curve(60.0, &pts), 50);
+        assert_eq!(eval_fan_curve(75.0, &pts), 75);
+        assert_eq!(eval_fan_curve(105.0, &pts), 100);
+        // Unsorted input should behave identically
+        let unsorted = [(90.0, 100.0), (30.0, 20.0), (60.0, 50.0)];
+        assert_eq!(eval_fan_curve(45.0, &unsorted), 35);
+        assert_eq!(eval_fan_curve(50.0, &[]), 0);
+    }
+
+    #[test]
+    fn tcc_presets_evenly_spaced() {
+        assert_eq!(tcc_presets(100, 15), vec![85, 90, 95, 100]);
+        assert_eq!(tcc_presets(100, 0), vec![100]);
     }
 }

@@ -128,6 +128,7 @@ pub struct BatteryState {
     pub stop_range: (i32, i32),
     pub kbd_timeout_ac: Option<String>,
     pub kbd_timeout_batt: Option<String>,
+    pub kbd_illumination: Option<bool>,
 }
 
 pub struct BatteryController {
@@ -155,7 +156,7 @@ impl BatteryController {
     pub fn read(&self) -> Result<BatteryState, String> {
         let enums: Vec<EnumAttr> = self
             .con
-            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute WHERE AttributeName = 'PrimaryBattChargeCfg' OR AttributeName = 'KbdBacklightTimeoutAc' OR AttributeName = 'KbdBacklightTimeoutBatt'")
+            .raw_query("SELECT AttributeName, CurrentValue FROM EnumerationAttribute WHERE AttributeName = 'PrimaryBattChargeCfg' OR AttributeName = 'KbdBacklightTimeoutAc' OR AttributeName = 'KbdBacklightTimeoutBatt' OR AttributeName = 'KeyboardIllumination'")
             .map_err(|e| format!("读取枚举属性失败: {e}"))?;
         let ints: Vec<IntAttr> = self
             .con
@@ -176,6 +177,10 @@ impl BatteryController {
             .iter()
             .find(|a| a.name == "KbdBacklightTimeoutBatt")
             .map(|a| a.current.clone());
+        let kbd_illumination = enums
+            .iter()
+            .find(|a| a.name == "KeyboardIllumination")
+            .map(|a| a.current.eq_ignore_ascii_case("Bright"));
         let start_attr = ints
             .iter()
             .find(|a| a.name == "CustomChargeStart")
@@ -203,6 +208,7 @@ impl BatteryController {
             ),
             kbd_timeout_ac,
             kbd_timeout_batt,
+            kbd_illumination,
         })
     }
 
@@ -239,6 +245,10 @@ impl BatteryController {
             "KbdBacklightTimeoutBatt"
         };
         self.set(attr, value)
+    }
+
+    pub fn set_kbd_illumination(&self, on: bool) -> Result<(), String> {
+        self.set("KeyboardIllumination", if on { "Bright" } else { "Disabled" })
     }
 
     /// Read current battery charge level from root\CIMV2 Win32_Battery.

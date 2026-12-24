@@ -3,7 +3,9 @@
 //! Runs on a dedicated worker thread so the UI thread never blocks on HID I/O.
 
 use eframe::egui;
-use std::sync::mpsc;
+use serde::Serialize;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
@@ -15,7 +17,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetInputReport, HidD_GetPreparsedData, HidD_SetFeature, HidD_SetOutputReport,
     HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -27,6 +29,9 @@ pub enum LightEffect {
     Wave,
     DualWave,
     Pulse,
+    MixPulse,
+    KnightRider,
+    Laser,
     Off,
 }
 
@@ -38,6 +43,9 @@ impl LightEffect {
             LightEffect::Wave,
             LightEffect::DualWave,
             LightEffect::Pulse,
+            LightEffect::MixPulse,
+            LightEffect::KnightRider,
+            LightEffect::Laser,
             LightEffect::Off,
         ]
     }
@@ -49,6 +57,9 @@ impl LightEffect {
             LightEffect::Wave => "波浪",
             LightEffect::DualWave => "双色流光",
             LightEffect::Pulse => "脉冲",
+            LightEffect::MixPulse => "双色脉冲",
+            LightEffect::KnightRider => "扫光",
+            LightEffect::Laser => "激光",
             LightEffect::Off => "熄灭",
         }
     }
@@ -60,6 +71,9 @@ impl LightEffect {
             LightEffect::Wave => "横向流光",
             LightEffect::DualWave => "双色过渡",
             LightEffect::Pulse => "节奏闪烁",
+            LightEffect::MixPulse => "双色闪烁",
+            LightEffect::KnightRider => "往返扫描",
+            LightEffect::Laser => "光束穿梭",
             LightEffect::Off => "已熄灭",
         }
     }
@@ -67,8 +81,18 @@ impl LightEffect {
     pub fn is_dynamic(self) -> bool {
         matches!(
             self,
-            LightEffect::Breath | LightEffect::Wave | LightEffect::DualWave | LightEffect::Pulse
+            LightEffect::Breath
+                | LightEffect::Wave
+                | LightEffect::DualWave
+                | LightEffect::Pulse
+                | LightEffect::MixPulse
+                | LightEffect::KnightRider
+                | LightEffect::Laser
         )
+    }
+
+    pub fn is_dual_color(self) -> bool {
+        matches!(self, LightEffect::DualWave | LightEffect::MixPulse)
     }
 }
 
@@ -93,8 +117,40 @@ impl Default for LightConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LightDiagDevice {
+    pub version: String,
+    pub vid: String,
+    pub pid: String,
+    pub report_len: usize,
+    pub last_ok: bool,
+    pub last_err: Option<String>,
+    pub status_byte: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LightDiagSnapshot {
+    pub devices: Vec<LightDiagDevice>,
+    pub direct_active: bool,
+    pub frames_applied: u64,
+    pub last_frame_rgb0: Option<[u8; 3]>,
+    pub last_frame_ms: u64,
+    pub last_apply_ok: Option<bool>,
+    pub last_apply_err: Option<String>,
+    #[serde(skip)]
+    pub last_frame: Option<Vec<[u8; 3]>>,
+}
+
+pub type SharedLightDiag = Arc<Mutex<LightDiagSnapshot>>;
+
 pub enum LightCmd {
     Apply(LightConfig),
+    DirectFrame(Vec<[u8; 3]>),
+    DirectFrameSync {
+        colors: Vec<[u8; 3]>,
+        reply: mpsc::Sender<LightDiagSnapshot>,
+    },
+    Probe(mpsc::Sender<LightDiagSnapshot>),
 }
 
 pub enum LightMsg {
@@ -112,6 +168,8 @@ enum ApiVersion {
 struct LightDevice {
     handle: HANDLE,
     version: ApiVersion,
+    vid: u16,
+    pid: u16,
     report_len: usize,
 }
 
@@ -225,6 +283,9 @@ impl LightDevice {
                 LightEffect::Wave => (3, 1),
                 LightEffect::DualWave => (4, 2),
                 LightEffect::Pulse => (8, 1),
+                LightEffect::MixPulse => (9, 2),
+                LightEffect::KnightRider => (0x0A, 1),
+                LightEffect::Laser => (0x0B, 1),
                 _ => (2, 1),
             };
             let [r1, g1, b1] = cfg.primary;
@@ -255,6 +316,47 @@ impl LightDevice {
             }
         }
 
+        Ok(())
+    }
+
+    fn v5_apply_frame(&self, colors: &[[u8; 3]], direct_active: &mut bool) -> Result<(), String> {
+        if !*direct_active {
+            // Match v5_apply order: set brightness FIRST (it sends Reset), then stop effects.
+            let _ = self.v5_set_brightness(100, false);
+            self.v5_reset();
+            let _ = self.v5_send(&[0x80, 0x01, 0xFE, 0x00, 0x00, 0x01, 0x01, 0x01]);
+            let _ = self.v5_update();
+            *direct_active = true;
+        }
+        self.v5_reset();
+        let len = self.report_len.max(64);
+        let mut idx: usize = 0;
+        while idx < 144 {
+            let mut buf = vec![0u8; len];
+            buf[0] = 0xCC;
+            buf[1] = 0x8C;
+            buf[2] = 0x02;
+            let mut pos = 4;
+            while pos + 4 <= len && idx < 144 {
+                let [r, g, b] = colors.get(idx).copied().unwrap_or([0, 0, 0]);
+                buf[pos] = (idx as u8).wrapping_add(1);
+                buf[pos + 1] = r;
+                buf[pos + 2] = g;
+                buf[pos + 3] = b;
+                pos += 4;
+                idx += 1;
+            }
+            let ok = unsafe { HidD_SetFeature(self.handle, buf.as_ptr().cast(), len as u32) };
+            if !ok {
+                let err = unsafe { GetLastError().0 };
+                return Err(format!("写入逐键颜色帧失败 (idx={idx}, err={err})"));
+            }
+        }
+        let _ = self.v5_send(&[0x8C, 0x13]);
+        if !self.v5_update() {
+            let err = unsafe { GetLastError().0 };
+            return Err(format!("提交逐键颜色帧失败 (err={err})"));
+        }
         Ok(())
     }
 
@@ -350,6 +452,18 @@ impl LightDevice {
                     [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
                     [1, hold, 0xDC, 0x00, tempo, 0, 0, 0],
                 ),
+                LightEffect::MixPulse => (
+                    [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
+                    [1, hold, 0xDC, 0x00, tempo, r2, g2, b2],
+                ),
+                LightEffect::KnightRider => (
+                    [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
+                    [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
+                ),
+                LightEffect::Laser => (
+                    [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
+                    [1, hold, 0xDC, 0x00, tempo, 0, 0, 0],
+                ),
                 _ => (
                     [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
                     [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
@@ -365,6 +479,84 @@ impl LightDevice {
 
         let _ = self.v4_update();
         Ok(())
+    }
+
+    fn v4_apply_frame(
+        &self,
+        colors: &[[u8; 3]],
+        last_v4: &mut Option<[[u8; 3]; 4]>,
+    ) -> Result<(), String> {
+        // Sample the 6x24 matrix as 4 horizontal zones (6 cols each) so rainbow/gradient
+        // frames never wash out to white from a full-keyboard global average.
+        let mut zones = [[0u8; 3]; 4];
+        for (z, slot) in zones.iter_mut().enumerate() {
+            let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+            let col_start = z * 6;
+            for row in 0..6usize {
+                for col in col_start..(col_start + 6) {
+                    if let Some(&[r, g, b]) = colors.get(row * 24 + col) {
+                        if r > 0 || g > 0 || b > 0 {
+                            sr += r as u64;
+                            sg += g as u64;
+                            sb += b as u64;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            if cnt > 0 {
+                *slot = [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8];
+            }
+        }
+
+        if let Some(prev) = *last_v4 {
+            let unchanged = prev.iter().zip(zones.iter()).all(|(a, b)| {
+                a[0].abs_diff(b[0]) < 4 && a[1].abs_diff(b[1]) < 4 && a[2].abs_diff(b[2]) < 4
+            });
+            if unchanged {
+                return Ok(());
+            }
+        } else {
+            let _ = self.v4_set_brightness(100);
+        }
+        *last_v4 = Some(zones);
+        let _ = self.v4_reset();
+        for (z, &[r, g, b]) in zones.iter().enumerate() {
+            let pkt = [0x03, 0x27, r, g, b, 0x00, 1, z as u8];
+            if !self.v4_send(&pkt) {
+                let err = unsafe { GetLastError().0 };
+                return Err(format!("V4 写入分区 {z} 颜色失败 (err={err})"));
+            }
+        }
+        // Fallback fill for remaining IDs (4..16) using zone 0 so 1-zone/logo LEDs stay vivid.
+        let [r0, g0, b0] = zones[0];
+        let mut rest = vec![0x03, 0x27, r0, g0, b0, 0x00, 12];
+        for id in 4u8..16 {
+            rest.push(id);
+        }
+        let _ = self.v4_send(&rest);
+        if !self.v4_update() {
+            let err = unsafe { GetLastError().0 };
+            return Err(format!("V4 提交颜色失败 (err={err})"));
+        }
+        Ok(())
+    }
+
+    fn probe_status(&self) -> Option<u8> {
+        match self.version {
+            ApiVersion::V5 => Some(self.v5_status()),
+            ApiVersion::V4 => {
+                let len = self.report_len.max(34);
+                let mut buf = vec![0u8; len];
+                buf[0] = 0x00;
+                let ok = unsafe { HidD_GetInputReport(self.handle, buf.as_mut_ptr().cast(), len as u32) };
+                if ok {
+                    Some(buf[2])
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn apply(&self, cfg: &LightConfig) -> Result<(), String> {
@@ -481,6 +673,8 @@ impl LightController {
                     devices.push(LightDevice {
                         handle,
                         version,
+                        vid: attr.VendorID,
+                        pid: attr.ProductID,
                         report_len,
                     });
                 } else {
@@ -501,32 +695,121 @@ impl LightController {
         self.devices.len()
     }
 
-    pub fn apply(&self, cfg: &LightConfig) -> Result<(), String> {
+    fn init_diag(&self) -> Vec<LightDiagDevice> {
+        self.devices
+            .iter()
+            .map(|d| LightDiagDevice {
+                version: format!("{:?}", d.version),
+                vid: format!("0x{:04X}", d.vid),
+                pid: format!("0x{:04X}", d.pid),
+                report_len: d.report_len,
+                last_ok: true,
+                last_err: None,
+                status_byte: None,
+            })
+            .collect()
+    }
+
+    pub fn probe_into(&self, diag: &mut LightDiagSnapshot) {
+        if diag.devices.len() != self.devices.len() {
+            diag.devices = self.init_diag();
+        }
+        for (dev, entry) in self.devices.iter().zip(diag.devices.iter_mut()) {
+            entry.status_byte = dev.probe_status();
+        }
+    }
+
+    pub fn apply_with_diag(&self, cfg: &LightConfig, diag: &mut LightDiagSnapshot) -> Result<(), String> {
+        if diag.devices.len() != self.devices.len() {
+            diag.devices = self.init_diag();
+        }
         let mut any_ok = false;
         let mut last_err = None;
-        for dev in &self.devices {
+        for (dev, entry) in self.devices.iter().zip(diag.devices.iter_mut()) {
             match dev.apply(cfg) {
-                Ok(()) => any_ok = true,
-                Err(e) => last_err = Some(e),
+                Ok(()) => {
+                    entry.last_ok = true;
+                    entry.last_err = None;
+                    any_ok = true;
+                }
+                Err(e) => {
+                    entry.last_ok = false;
+                    entry.last_err = Some(e.clone());
+                    last_err = Some(e);
+                }
             }
         }
+        diag.last_apply_ok = Some(any_ok);
+        diag.last_apply_err = if any_ok { None } else { last_err.clone() };
         if any_ok {
             Ok(())
         } else {
             Err(last_err.unwrap_or_else(|| "灯光设置失败".to_owned()))
         }
     }
+
+    pub fn apply_direct_frame_with_diag(
+        &self,
+        colors: &[[u8; 3]],
+        direct_active: &mut bool,
+        last_v4: &mut Option<[[u8; 3]; 4]>,
+        diag: &mut LightDiagSnapshot,
+    ) -> Result<(), String> {
+        if diag.devices.len() != self.devices.len() {
+            diag.devices = self.init_diag();
+        }
+        let t0 = Instant::now();
+        let mut any_ok = false;
+        let mut last_err = None;
+        for (dev, entry) in self.devices.iter().zip(diag.devices.iter_mut()) {
+            let res = match dev.version {
+                ApiVersion::V5 => dev.v5_apply_frame(colors, direct_active),
+                ApiVersion::V4 => dev.v4_apply_frame(colors, last_v4),
+            };
+            match res {
+                Ok(()) => {
+                    entry.last_ok = true;
+                    entry.last_err = None;
+                    any_ok = true;
+                }
+                Err(e) => {
+                    entry.last_ok = false;
+                    entry.last_err = Some(e.clone());
+                    last_err = Some(e);
+                }
+            }
+        }
+        diag.direct_active = *direct_active;
+        diag.frames_applied = diag.frames_applied.saturating_add(1);
+        diag.last_frame_rgb0 = colors.first().copied();
+        diag.last_frame_ms = t0.elapsed().as_millis() as u64;
+        diag.last_frame = Some(colors.to_vec());
+        diag.last_apply_ok = Some(any_ok);
+        diag.last_apply_err = if any_ok { None } else { last_err.clone() };
+        if any_ok {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| "直控灯光帧失败".to_owned()))
+        }
+    }
 }
 
 /// Spawn a dedicated lighting worker thread.
 /// Does NOT overwrite the user's current lighting on startup — only applies on demand.
-pub fn spawn_light_worker(ctx: egui::Context) -> (mpsc::Sender<LightCmd>, mpsc::Receiver<LightMsg>) {
+pub fn spawn_light_worker(
+    ctx: egui::Context,
+) -> (mpsc::Sender<LightCmd>, mpsc::Receiver<LightMsg>, SharedLightDiag) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<LightCmd>();
     let (evt_tx, evt_rx) = mpsc::channel::<LightMsg>();
+    let diag: SharedLightDiag = Arc::new(Mutex::new(LightDiagSnapshot::default()));
+    let diag_worker = Arc::clone(&diag);
 
     std::thread::spawn(move || {
         let ctrl = match LightController::new() {
             Ok(c) => {
+                if let Ok(mut d) = diag_worker.lock() {
+                    d.devices = c.init_diag();
+                }
                 let _ = evt_tx.send(LightMsg::Ready {
                     count: c.device_count(),
                 });
@@ -540,23 +823,102 @@ pub fn spawn_light_worker(ctx: egui::Context) -> (mpsc::Sender<LightCmd>, mpsc::
             }
         };
 
+        let mut direct_active = false;
+        let mut last_v4: Option<[[u8; 3]; 4]> = None;
+        let mut last_ui_repaint = Instant::now() - std::time::Duration::from_millis(50);
+
         while let Ok(mut cmd) = cmd_rx.recv() {
-            // Coalesce queued drag updates so we only send the latest configuration.
-            while let Ok(newer) = cmd_rx.try_recv() {
-                cmd = newer;
+            // Only coalesce consecutive async DirectFrame commands so sync Probe/Apply never get dropped.
+            if matches!(cmd, LightCmd::DirectFrame(_)) {
+                while let Ok(newer) = cmd_rx.try_recv() {
+                    match newer {
+                        LightCmd::DirectFrame(_) => cmd = newer,
+                        other => {
+                            if let (LightCmd::DirectFrame(colors), Some(c)) = (&cmd, &ctrl) {
+                                if let Ok(mut d) = diag_worker.lock() {
+                                    let _ = c.apply_direct_frame_with_diag(
+                                        colors,
+                                        &mut direct_active,
+                                        &mut last_v4,
+                                        &mut d,
+                                    );
+                                }
+                            }
+                            cmd = other;
+                            break;
+                        }
+                    }
+                }
             }
             match cmd {
                 LightCmd::Apply(cfg) => {
+                    direct_active = false;
+                    last_v4 = None;
                     let res = match &ctrl {
-                        Some(c) => c.apply(&cfg),
+                        Some(c) => {
+                            if let Ok(mut d) = diag_worker.lock() {
+                                d.direct_active = false;
+                                d.last_frame = None;
+                                c.apply_with_diag(&cfg, &mut d)
+                            } else {
+                                Err("诊断状态锁定失败".to_owned())
+                            }
+                        }
                         None => Err("灯光设备不可用".to_owned()),
                     };
                     let _ = evt_tx.send(LightMsg::Applied(res));
                     ctx.request_repaint();
                 }
+                LightCmd::DirectFrame(colors) => {
+                    if let Some(c) = &ctrl {
+                        if let Ok(mut d) = diag_worker.lock() {
+                            let _ = c.apply_direct_frame_with_diag(
+                                &colors,
+                                &mut direct_active,
+                                &mut last_v4,
+                                &mut d,
+                            );
+                        }
+                        if last_ui_repaint.elapsed() >= std::time::Duration::from_millis(33) {
+                            last_ui_repaint = Instant::now();
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                LightCmd::DirectFrameSync { colors, reply } => {
+                    let snap = if let Ok(mut d) = diag_worker.lock() {
+                        if let Some(c) = &ctrl {
+                            let _ = c.apply_direct_frame_with_diag(
+                                &colors,
+                                &mut direct_active,
+                                &mut last_v4,
+                                &mut d,
+                            );
+                        }
+                        d.clone()
+                    } else {
+                        LightDiagSnapshot::default()
+                    };
+                    if last_ui_repaint.elapsed() >= std::time::Duration::from_millis(33) {
+                        last_ui_repaint = Instant::now();
+                        ctx.request_repaint();
+                    }
+                    let _ = reply.send(snap);
+                }
+                LightCmd::Probe(reply) => {
+                    let snap = if let Ok(mut d) = diag_worker.lock() {
+                        if let Some(c) = &ctrl {
+                            c.probe_into(&mut d);
+                        }
+                        d.clone()
+                    } else {
+                        LightDiagSnapshot::default()
+                    };
+                    let _ = reply.send(snap);
+                }
             }
         }
     });
 
-    (cmd_tx, evt_rx)
+    (cmd_tx, evt_rx, diag)
 }

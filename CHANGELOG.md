@@ -7,6 +7,15 @@
 
 ---
 
+## 1.5.0（2026-12-24）— 背光总开关、温度墙、隐藏灯效、风扇曲线闭环与 OpenRGB Server
+
+- **BIOS 键盘背光总开关（`src/battery.rs`、`src/main.rs`）**：复用单条 `EnumerationAttribute` 查询顺带读取并控制 `KeyboardIllumination`（`Bright`/`Disabled`），位于「灯光」页「背光休眠」卡片右上角。
+- **CPU 温度墙控制 TCC Offset（`src/main.rs`）**：在「监控」页性能模式卡片内新增快捷档位胶囊（按本机 `max_tcc`/`max_offset` 生成 4 档），一键下发并回读校验。
+- **Darfon V5 隐藏硬件灯效（`src/lighting.rs`、`src/widgets.rs`）**：新增 **双色脉冲 (`0x09`) / 扫光 (`0x0A`) / 激光 (`0x0B`)** 及对应 V4 映射与实时预览动画，灯光模式栏升级为 2 行（5+4）整齐布局。
+- **自定义温控风扇曲线闭环（`src/main.rs`）**：支持启用/更新/停用曲线，后台线程按 `max(CPU, GPU)` 温度分段线性插值并带 ≥2% 迟滞防抖（最小化时仍持续控温），切换模式或手动调速时自动停用曲线。
+- **内置纯 Rust OpenRGB SDK Server（`src/openrgb.rs`）**：Protocol v3，监听 `127.0.0.1:6742`，将 G16 键盘暴露为 144 键矩阵键盘（`G-Box Keyboard`），零驱动、零反作弊风险对接 Artemis 2 / Project Aurora / SignalRGB Bridge；通过 `openrgb-python 0.3.8` 实连交叉验收，并支持灯光页 4 排键盘预览实时渲染逐键直控帧。
+- **内置纯 Rust MCP Streamable HTTP Server（`src/mcp.rs`）**：监听 `127.0.0.1:6743/mcp`，提供 `gbox_status`、`gbox_hid_probe`、`gbox_set_light`、`gbox_send_direct_frame`、`gbox_openrgb_toggle` 5 个闭环调试工具（零 UI 侵占）。
+
 ## 1.4.0（2026-12-24）— 灯光控制与监控/灯光双分页
 
 - **纯 Rust Win32 HID 灯光后端（`src/lighting.rs`）**：
