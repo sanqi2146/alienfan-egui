@@ -41,14 +41,12 @@ pub enum McpAction {
 
 fn parse_effect(name: &str) -> LightEffect {
     match name.trim().to_ascii_lowercase().as_str() {
-        "solid" => LightEffect::Solid,
-        "breath" | "breathing" => LightEffect::Breath,
-        "wave" => LightEffect::Wave,
-        "dualwave" | "dual_wave" => LightEffect::DualWave,
-        "pulse" => LightEffect::Pulse,
-        "mixpulse" | "mix_pulse" => LightEffect::MixPulse,
-        "knightrider" | "knight_rider" | "scan" => LightEffect::KnightRider,
-        "laser" => LightEffect::Laser,
+        "solid" | "color" => LightEffect::Solid,
+        "pulse" | "breath" | "breathing" => LightEffect::Pulse,
+        "morph" | "dualwave" | "dual_wave" => LightEffect::Morph,
+        "blink" | "flash" => LightEffect::Blink,
+        "spectrum" | "rainbow" => LightEffect::Spectrum,
+        "default_blue" | "defaultblue" | "blue" => LightEffect::DefaultBlue,
         "off" => LightEffect::Off,
         _ => LightEffect::Solid,
     }
@@ -73,7 +71,7 @@ fn tool_definitions() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "effect": { "type": "string" },
+                        "effect": { "type": "string", "description": "solid | pulse | morph | blink | spectrum | default_blue | off" },
                         "r": { "type": "integer", "minimum": 0, "maximum": 255 },
                         "g": { "type": "integer", "minimum": 0, "maximum": 255 },
                         "b": { "type": "integer", "minimum": 0, "maximum": 255 },

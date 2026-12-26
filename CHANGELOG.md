@@ -7,6 +7,13 @@
 
 ---
 
+## 1.5.1（2026-12-26）— 1-Zone AWCC 官方灯效对齐与自定义预设色
+
+- **1-Zone 键盘灯效精简对齐 AWCC 官方预设（`src/lighting.rs`、`src/widgets.rs`、`src/main.rs`、`src/mcp.rs`）**：将灯效精简为 6 项官方预设 + 熄灭（`常亮` / `脉冲` / `变形` / `闪烁` / `频谱` / `默认蓝` / `熄灭`），灯效栏调整为 **4+4 对称布局**（第一行开头为 BIOS 背光总开关）。
+- **补齐 AW-ELC V4 原生「频谱」灯效（`src/lighting.rs`）**：连续下发 2 个 `0x03 0x24` 动作包（红→黄→绿→青→蓝→品红 6 色硬件循环）；同步添加 `DEFAULT_BLUE_RGB = [0x00, 0x78, 0xFF]` 与 `awcc_effect_list_matches_official_one_zone_presets` 单元测试。
+- **实时预览对齐 1-Zone 物理效果（`src/widgets.rs`）**：非 OpenRGB 直控模式下按全区同步渲染呼吸、双色渐变、闪烁与频谱循环，并重绘 `频谱` 与 `默认蓝` 图标。
+- **自定义预设颜色保存与持久化（`src/widgets.rs`、`src/main.rs`）**：内置 8 色点下方新增 8 槽自定义预设行，支持点击 `+` 保存（自动去重）、左键应用、右键删除，持久化到 `%APPDATA%\G-Box\presets.json` 跨版本通用；补充 `custom_color_presets_roundtrip_and_dedup` 单元测试。
+
 ## 1.5.0（2026-12-24）— 背光总开关、温度墙、隐藏灯效、风扇曲线闭环与 OpenRGB Server
 
 - **BIOS 键盘背光总开关（`src/battery.rs`、`src/main.rs`）**：复用单条 `EnumerationAttribute` 查询顺带读取并控制 `KeyboardIllumination`（`Bright`/`Disabled`），位于「灯光」页「背光休眠」卡片右上角。

@@ -1181,29 +1181,17 @@ fn draw_effect_icon(paint: &egui::Painter, c: Pos2, idx: usize, color: Color32) 
             paint.circle_filled(c, 4.0, color);
         }
         1 => {
-            // Breath: concentric circles
+            // Pulse: concentric breathing circles
             paint.circle_stroke(c, 2.5, Stroke::new(1.4_f32, color));
             paint.circle_stroke(c, 5.0, Stroke::new(1.1_f32, with_alpha(color, 180)));
         }
         2 => {
-            // Wave: sine curve
-            let pts: Vec<Pos2> = (0..=10)
-                .map(|i| {
-                    let t = i as f32 / 10.0;
-                    let x = c.x - 5.2 + t * 10.4;
-                    let y = c.y - (t * std::f32::consts::TAU).sin() * 3.0;
-                    Pos2::new(x, y)
-                })
-                .collect();
-            paint.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
-        }
-        3 => {
-            // DualWave: interlocking circles
+            // Morph: interlocking dual-color circles
             paint.circle_stroke(c + Vec2::new(-2.4, 0.0), 3.3, Stroke::new(1.4_f32, color));
             paint.circle_stroke(c + Vec2::new(2.4, 0.0), 3.3, Stroke::new(1.4_f32, color));
         }
-        4 => {
-            // Pulse: heartbeat line
+        3 => {
+            // Blink: heartbeat spike line
             let pts = vec![
                 c + Vec2::new(-5.4, 0.0),
                 c + Vec2::new(-2.6, 0.0),
@@ -1214,34 +1202,19 @@ fn draw_effect_icon(paint: &egui::Painter, c: Pos2, idx: usize, color: Color32) 
             ];
             paint.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
         }
+        4 => {
+            // Spectrum: 4 vertical equalizer bars
+            for (dx, half_h) in [(-4.2_f32, 2.2_f32), (-1.4, 4.4), (1.4, 3.0), (4.2, 4.8)] {
+                paint.line_segment(
+                    [c + Vec2::new(dx, half_h), c + Vec2::new(dx, -half_h)],
+                    Stroke::new(1.6_f32, color),
+                );
+            }
+        }
         5 => {
-            // MixPulse: double spike heartbeat
-            let pts = vec![
-                c + Vec2::new(-5.5, 0.0),
-                c + Vec2::new(-3.4, -4.2),
-                c + Vec2::new(-1.6, 4.0),
-                c + Vec2::new(0.0, 0.0),
-                c + Vec2::new(1.6, -4.2),
-                c + Vec2::new(3.4, 4.0),
-                c + Vec2::new(5.5, 0.0),
-            ];
-            paint.add(Shape::line(pts, Stroke::new(1.4_f32, color)));
-        }
-        6 => {
-            // KnightRider: horizontal scan bar with arrows
-            paint.line_segment(
-                [c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)],
-                Stroke::new(1.5_f32, with_alpha(color, 130)),
-            );
-            paint.circle_filled(c, 2.7, color);
-        }
-        7 => {
-            // Laser: sharp directional beam
-            paint.line_segment(
-                [c + Vec2::new(-5.4, 2.4), c + Vec2::new(5.4, -2.4)],
-                Stroke::new(1.8_f32, color),
-            );
-            paint.circle_filled(c + Vec2::new(5.2, -2.3), 1.8, color);
+            // DefaultBlue: filled core with subtle outer ring
+            paint.circle_stroke(c, 4.8, Stroke::new(1.2_f32, with_alpha(color, 175)));
+            paint.circle_filled(c, 2.5, color);
         }
         _ => {
             // Off: power icon
@@ -1623,48 +1596,33 @@ pub fn keyboard_preview(
                 match effect {
                     LightEffect::Off => 0.0,
                     LightEffect::Solid => br,
-                    LightEffect::Breath => br * (0.22 + 0.78 * (0.5 + 0.5 * (t * 2.0).sin())),
-                    LightEffect::Wave => {
-                        let wv = 0.5 + 0.5 * (nx * std::f32::consts::TAU - t * 2.8).sin();
-                        br * (0.28 + 0.72 * wv)
+                    LightEffect::DefaultBlue => {
+                        let [dr, dg, db] = crate::lighting::DEFAULT_BLUE_RGB;
+                        r = dr as f32;
+                        g = dg as f32;
+                        b = db as f32;
+                        br
                     }
-                    LightEffect::DualWave => {
-                        let mix = 0.5 + 0.5 * (nx * std::f32::consts::PI * 1.8 - t * 2.2).sin();
+                    LightEffect::Pulse => br * (0.18 + 0.82 * (0.5 + 0.5 * (t * 2.0).sin())),
+                    LightEffect::Morph => {
+                        let mix = 0.5 + 0.5 * (t * 1.8).sin();
                         r = r + (secondary[0] as f32 - r) * mix;
                         g = g + (secondary[1] as f32 - g) * mix;
                         b = b + (secondary[2] as f32 - b) * mix;
                         br * 0.96
                     }
-                    LightEffect::Pulse => {
+                    LightEffect::Blink => {
                         let ph = (t * 0.85).fract();
                         let d = (ph - 0.16) * 6.5;
                         let pulse = (-d * d).exp();
                         br * (0.08 + 0.92 * pulse)
                     }
-                    LightEffect::MixPulse => {
-                        let cyc = (t * 0.85) % 2.0;
-                        if cyc >= 1.0 {
-                            r = secondary[0] as f32;
-                            g = secondary[1] as f32;
-                            b = secondary[2] as f32;
-                        }
-                        let ph = cyc.fract();
-                        let d = (ph - 0.18) * 6.0;
-                        let pulse = (-d * d).exp();
-                        br * (0.08 + 0.92 * pulse)
-                    }
-                    LightEffect::KnightRider => {
-                        let ph = (t * 0.55) % 2.0;
-                        let head = if ph < 1.0 { ph } else { 2.0 - ph };
-                        let dist = (nx - head).abs();
-                        let beam = (-dist * dist * 28.0).exp();
-                        br * (0.08 + 0.92 * beam)
-                    }
-                    LightEffect::Laser => {
-                        let head = (t * 1.15).fract();
-                        let dist = (nx - head).abs();
-                        let beam = (-dist * dist * 42.0).exp();
-                        br * (0.05 + 0.95 * beam)
+                    LightEffect::Spectrum => {
+                        let [sr, sg, sb] = hsv_to_rgb((t * 48.0) % 360.0, 1.0, 1.0);
+                        r = sr as f32;
+                        g = sg as f32;
+                        b = sb as f32;
+                        br * 0.96
                     }
                 }
             };
@@ -1704,8 +1662,8 @@ pub fn preset_color_row(
         return None;
     }
     let total_w = ui.available_width();
-    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 28.0), Sense::hover());
-    let dot_d = 22.0;
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::hover());
+    let dot_d = 20.0;
     let gap = if n > 1 {
         ((row_rect.width() - dot_d * n as f32) / (n - 1) as f32).max(2.0)
     } else {
@@ -1732,6 +1690,107 @@ pub fn preset_color_row(
         let _ = resp.on_hover_text(name);
     }
     picked
+}
+
+pub enum CustomPresetAction {
+    Apply([u8; 3]),
+    Add,
+    Delete(usize, [u8; 3]),
+}
+
+/// User-saved custom color preset row aligned with `preset_color_row`.
+/// Left-click a dot to apply, right-click to delete, click `+` / empty slot to save current color.
+pub fn custom_preset_color_row(
+    ui: &mut egui::Ui,
+    presets: &[[u8; 3]],
+    max_slots: usize,
+    current: [u8; 3],
+    p: Palette,
+) -> Option<CustomPresetAction> {
+    if max_slots == 0 {
+        return None;
+    }
+    let total_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::hover());
+    let dot_d = 20.0;
+    let gap = if max_slots > 1 {
+        ((row_rect.width() - dot_d * max_slots as f32) / (max_slots - 1) as f32).max(2.0)
+    } else {
+        0.0
+    };
+    let mut action = None;
+    for i in 0..max_slots {
+        let cx = row_rect.min.x + dot_d * 0.5 + (dot_d + gap) * i as f32;
+        let cy = row_rect.center().y;
+        let center = Pos2::new(cx, cy);
+        let crect = Rect::from_center_size(center, Vec2::splat(dot_d + 4.0));
+        let resp = ui.interact(crect, ui.id().with(("custom_preset_dot", i)), Sense::click());
+        let paint = ui.painter();
+
+        if let Some(&rgb) = presets.get(i) {
+            let is_match = rgb == current;
+            if is_match {
+                paint.circle_stroke(center, dot_d * 0.5 + 3.0, Stroke::new(1.8_f32, p.text));
+            } else if resp.hovered() {
+                paint.circle_stroke(center, dot_d * 0.5 + 2.2, Stroke::new(1.2_f32, p.muted));
+            }
+            paint.circle_filled(center, dot_d * 0.5, rgb_color(rgb));
+            if resp.secondary_clicked() {
+                action = Some(CustomPresetAction::Delete(i, rgb));
+            } else if resp.clicked() {
+                action = Some(CustomPresetAction::Apply(rgb));
+            }
+            let _ = resp.on_hover_text(format!(
+                "#{:02X}{:02X}{:02X} · 左键应用 / 右键删除",
+                rgb[0], rgb[1], rgb[2]
+            ));
+        } else if i == presets.len() {
+            let hovered = resp.hovered();
+            if hovered {
+                paint.circle_filled(center, dot_d * 0.5, with_alpha(p.accent, 36));
+            }
+            paint.circle_stroke(
+                center,
+                dot_d * 0.5 - 0.5,
+                Stroke::new(1.3_f32, if hovered { p.accent } else { p.muted }),
+            );
+            let plus_col = if hovered { p.accent } else { p.muted };
+            paint.line_segment(
+                [center + Vec2::new(-4.0, 0.0), center + Vec2::new(4.0, 0.0)],
+                Stroke::new(1.5_f32, plus_col),
+            );
+            paint.line_segment(
+                [center + Vec2::new(0.0, -4.0), center + Vec2::new(0.0, 4.0)],
+                Stroke::new(1.5_f32, plus_col),
+            );
+            if resp.clicked() {
+                action = Some(CustomPresetAction::Add);
+            }
+            let _ = resp.on_hover_text("保存当前颜色到自定义预设");
+        } else {
+            let hovered = resp.hovered();
+            if hovered {
+                paint.circle_filled(center, dot_d * 0.5, with_alpha(p.accent, 20));
+            }
+            paint.circle_stroke(
+                center,
+                dot_d * 0.5 - 0.5,
+                Stroke::new(
+                    1.0_f32,
+                    if hovered {
+                        with_alpha(p.accent, 140)
+                    } else {
+                        with_alpha(p.well_line, 180)
+                    },
+                ),
+            );
+            if resp.clicked() {
+                action = Some(CustomPresetAction::Add);
+            }
+            let _ = resp.on_hover_text("保存当前颜色到自定义预设");
+        }
+    }
+    action
 }
 
 /// Thick rounded slider for lighting brightness / speed.

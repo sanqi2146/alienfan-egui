@@ -22,16 +22,16 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
+pub const DEFAULT_BLUE_RGB: [u8; 3] = [0x00, 0x78, 0xFF];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightEffect {
     Solid,
-    Breath,
-    Wave,
-    DualWave,
     Pulse,
-    MixPulse,
-    KnightRider,
-    Laser,
+    Morph,
+    Blink,
+    Spectrum,
+    DefaultBlue,
     Off,
 }
 
@@ -39,13 +39,11 @@ impl LightEffect {
     pub fn all() -> &'static [LightEffect] {
         &[
             LightEffect::Solid,
-            LightEffect::Breath,
-            LightEffect::Wave,
-            LightEffect::DualWave,
             LightEffect::Pulse,
-            LightEffect::MixPulse,
-            LightEffect::KnightRider,
-            LightEffect::Laser,
+            LightEffect::Morph,
+            LightEffect::Blink,
+            LightEffect::Spectrum,
+            LightEffect::DefaultBlue,
             LightEffect::Off,
         ]
     }
@@ -53,27 +51,23 @@ impl LightEffect {
     pub fn label(self) -> &'static str {
         match self {
             LightEffect::Solid => "常亮",
-            LightEffect::Breath => "呼吸",
-            LightEffect::Wave => "波浪",
-            LightEffect::DualWave => "双色流光",
             LightEffect::Pulse => "脉冲",
-            LightEffect::MixPulse => "双色脉冲",
-            LightEffect::KnightRider => "扫光",
-            LightEffect::Laser => "激光",
+            LightEffect::Morph => "变形",
+            LightEffect::Blink => "闪烁",
+            LightEffect::Spectrum => "频谱",
+            LightEffect::DefaultBlue => "默认蓝",
             LightEffect::Off => "熄灭",
         }
     }
 
     pub fn desc(self) -> &'static str {
         match self {
-            LightEffect::Solid => "全局同步",
-            LightEffect::Breath => "柔和明暗",
-            LightEffect::Wave => "横向流光",
-            LightEffect::DualWave => "双色过渡",
-            LightEffect::Pulse => "节奏闪烁",
-            LightEffect::MixPulse => "双色闪烁",
-            LightEffect::KnightRider => "往返扫描",
-            LightEffect::Laser => "光束穿梭",
+            LightEffect::Solid => "纯色常亮",
+            LightEffect::Pulse => "柔和呼吸",
+            LightEffect::Morph => "双色渐变",
+            LightEffect::Blink => "节奏闪烁",
+            LightEffect::Spectrum => "全色谱循环",
+            LightEffect::DefaultBlue => "官方默认蓝",
             LightEffect::Off => "已熄灭",
         }
     }
@@ -81,18 +75,12 @@ impl LightEffect {
     pub fn is_dynamic(self) -> bool {
         matches!(
             self,
-            LightEffect::Breath
-                | LightEffect::Wave
-                | LightEffect::DualWave
-                | LightEffect::Pulse
-                | LightEffect::MixPulse
-                | LightEffect::KnightRider
-                | LightEffect::Laser
+            LightEffect::Pulse | LightEffect::Morph | LightEffect::Blink | LightEffect::Spectrum
         )
     }
 
     pub fn is_dual_color(self) -> bool {
-        matches!(self, LightEffect::DualWave | LightEffect::MixPulse)
+        matches!(self, LightEffect::Morph)
     }
 }
 
@@ -243,7 +231,7 @@ impl LightDevice {
             .saturating_sub(((cfg.speed.clamp(1, 100) as u16 * 20) / 100).max(1) as u8))
             .clamp(1, 20);
 
-        if cfg.effect == LightEffect::Solid {
+        if matches!(cfg.effect, LightEffect::Solid | LightEffect::DefaultBlue) {
             // Stop any running hardware effect first.
             self.v5_reset();
             let _ = self.v5_send(&[0x80, 0x01, 0xFE, 0x00, 0x00, 0x01, 0x01, 0x01]);
@@ -251,7 +239,11 @@ impl LightDevice {
 
             // Set all key slots (0..144) to the same RGB color (15 keys per 64-byte packet).
             self.v5_reset();
-            let [r, g, b] = cfg.primary;
+            let [r, g, b] = if cfg.effect == LightEffect::DefaultBlue {
+                DEFAULT_BLUE_RGB
+            } else {
+                cfg.primary
+            };
             let len = self.report_len.max(64);
             let mut idx: u8 = 0;
             while idx < 144 {
@@ -279,13 +271,10 @@ impl LightDevice {
             }
         } else {
             let (eff_type, nc): (u8, u8) = match cfg.effect {
-                LightEffect::Breath => (2, 1),
-                LightEffect::Wave => (3, 1),
-                LightEffect::DualWave => (4, 2),
-                LightEffect::Pulse => (8, 1),
-                LightEffect::MixPulse => (9, 2),
-                LightEffect::KnightRider => (0x0A, 1),
-                LightEffect::Laser => (0x0B, 1),
+                LightEffect::Pulse => (2, 1),
+                LightEffect::Morph => (4, 2),
+                LightEffect::Blink => (8, 1),
+                LightEffect::Spectrum => (3, 1),
                 _ => (2, 1),
             };
             let [r1, g1, b1] = cfg.primary;
@@ -413,8 +402,12 @@ impl LightDevice {
         let _ = self.v4_set_brightness(cfg.brightness);
         let _ = self.v4_reset();
 
-        if cfg.effect == LightEffect::Solid {
-            let [r, g, b] = cfg.primary;
+        if matches!(cfg.effect, LightEffect::Solid | LightEffect::DefaultBlue) {
+            let [r, g, b] = if cfg.effect == LightEffect::DefaultBlue {
+                DEFAULT_BLUE_RGB
+            } else {
+                cfg.primary
+            };
             let mut pkt = vec![0x03, 0x27, r, g, b, 0x00, 16];
             for id in 0u8..16 {
                 pkt.push(id);
@@ -435,46 +428,47 @@ impl LightDevice {
             let [r1, g1, b1] = cfg.primary;
             let [r2, g2, b2] = cfg.secondary;
 
-            let (a1, a2) = match cfg.effect {
-                LightEffect::Breath => (
-                    [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
-                    [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
-                ),
-                LightEffect::DualWave => (
-                    [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
-                    [2, hold, 0xCF, 0x00, tempo, r2, g2, b2],
-                ),
-                LightEffect::Wave => (
-                    [2, hold, 0xAC, 0x00, tempo, r1, g1, b1],
-                    [2, hold, 0xAC, 0x00, tempo, r2, g2, b2],
-                ),
-                LightEffect::Pulse => (
-                    [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
-                    [1, hold, 0xDC, 0x00, tempo, 0, 0, 0],
-                ),
-                LightEffect::MixPulse => (
-                    [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
-                    [1, hold, 0xDC, 0x00, tempo, r2, g2, b2],
-                ),
-                LightEffect::KnightRider => (
-                    [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
-                    [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
-                ),
-                LightEffect::Laser => (
-                    [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
-                    [1, hold, 0xDC, 0x00, tempo, 0, 0, 0],
-                ),
-                _ => (
-                    [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
-                    [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
-                ),
-            };
+            if cfg.effect == LightEffect::Spectrum {
+                // Two 3-action packets cycle across 6 spectrum hues natively in hardware.
+                let mut pkt1 = Vec::with_capacity(26);
+                pkt1.extend_from_slice(&[0x03, 0x24]);
+                for [r, g, b] in [[255u8, 0, 0], [255, 255, 0], [0, 255, 0]] {
+                    pkt1.extend_from_slice(&[2, hold, 0xCF, 0x00, tempo, r, g, b]);
+                }
+                let _ = self.v4_send(&pkt1);
 
-            let mut pkt = Vec::with_capacity(18);
-            pkt.extend_from_slice(&[0x03, 0x24]);
-            pkt.extend_from_slice(&a1);
-            pkt.extend_from_slice(&a2);
-            let _ = self.v4_send(&pkt);
+                let mut pkt2 = Vec::with_capacity(26);
+                pkt2.extend_from_slice(&[0x03, 0x24]);
+                for [r, g, b] in [[0u8, 255, 255], [0, 0, 255], [255, 0, 255]] {
+                    pkt2.extend_from_slice(&[2, hold, 0xCF, 0x00, tempo, r, g, b]);
+                }
+                let _ = self.v4_send(&pkt2);
+            } else {
+                let (a1, a2) = match cfg.effect {
+                    LightEffect::Pulse => (
+                        [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
+                        [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
+                    ),
+                    LightEffect::Morph => (
+                        [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
+                        [2, hold, 0xCF, 0x00, tempo, r2, g2, b2],
+                    ),
+                    LightEffect::Blink => (
+                        [1, hold, 0xDC, 0x00, tempo, r1, g1, b1],
+                        [1, hold, 0xDC, 0x00, tempo, 0, 0, 0],
+                    ),
+                    _ => (
+                        [2, hold, 0xCF, 0x00, tempo, r1, g1, b1],
+                        [2, hold, 0xCF, 0x00, tempo, 0, 0, 0],
+                    ),
+                };
+
+                let mut pkt = Vec::with_capacity(18);
+                pkt.extend_from_slice(&[0x03, 0x24]);
+                pkt.extend_from_slice(&a1);
+                pkt.extend_from_slice(&a2);
+                let _ = self.v4_send(&pkt);
+            }
         }
 
         let _ = self.v4_update();
@@ -921,4 +915,31 @@ pub fn spawn_light_worker(
     });
 
     (cmd_tx, evt_rx, diag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn awcc_effect_list_matches_official_one_zone_presets() {
+        let all = LightEffect::all();
+        assert_eq!(all.len(), 7);
+        let labels: Vec<&str> = all.iter().map(|e| e.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["常亮", "脉冲", "变形", "闪烁", "频谱", "默认蓝", "熄灭"]
+        );
+        assert!(!LightEffect::Solid.is_dynamic());
+        assert!(!LightEffect::DefaultBlue.is_dynamic());
+        assert!(!LightEffect::Off.is_dynamic());
+        assert!(LightEffect::Pulse.is_dynamic());
+        assert!(LightEffect::Morph.is_dynamic());
+        assert!(LightEffect::Blink.is_dynamic());
+        assert!(LightEffect::Spectrum.is_dynamic());
+        assert!(LightEffect::Morph.is_dual_color());
+        assert!(!LightEffect::Pulse.is_dual_color());
+        assert!(!LightEffect::Spectrum.is_dual_color());
+        assert_eq!(DEFAULT_BLUE_RGB, [0x00, 0x78, 0xFF]);
+    }
 }

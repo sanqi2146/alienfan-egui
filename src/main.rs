@@ -112,6 +112,63 @@ enum StatusTone {
     Warn,
 }
 
+const MAX_CUSTOM_PRESETS: usize = 8;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct UserPresetsFile {
+    #[serde(default)]
+    custom_colors: Vec<[u8; 3]>,
+}
+
+fn user_presets_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata)
+            .join("G-Box")
+            .join("presets.json")
+    } else if let Ok(exe) = std::env::current_exe() {
+        exe.parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("g-box-presets.json")
+    } else {
+        std::path::PathBuf::from("g-box-presets.json")
+    }
+}
+
+fn load_custom_presets_from(path: &std::path::Path) -> Vec<[u8; 3]> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut file) = serde_json::from_str::<UserPresetsFile>(&raw) else {
+        return Vec::new();
+    };
+    file.custom_colors.truncate(MAX_CUSTOM_PRESETS);
+    file.custom_colors
+}
+
+fn save_custom_presets_to(path: &std::path::Path, colors: &[[u8; 3]]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    let data = UserPresetsFile {
+        custom_colors: colors.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&data).map_err(|e| format!("序列化失败: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("写入失败: {e}"))
+}
+
+fn add_custom_preset(colors: &mut Vec<[u8; 3]>, rgb: [u8; 3]) -> Result<(), &'static str> {
+    if colors.contains(&rgb) {
+        return Err("预设已存在");
+    }
+    if colors.len() >= MAX_CUSTOM_PRESETS {
+        return Err("最多保存 8 个预设，右键可删除");
+    }
+    colors.push(rgb);
+    Ok(())
+}
+
 const LIGHT_PRESETS: [(&str, [u8; 3]); 8] = [
     ("游匣紫", [0xA8, 0x68, 0xFF]),
     ("极光蓝", [0x5B, 0x8C, 0xFF]),
@@ -548,6 +605,7 @@ struct FanApp {
     prev_brightness: u8,
     color_slot: usize,
     hsv_slots: [(f32, f32, f32); 2],
+    custom_presets: Vec<[u8; 3]>,
     last_light_send: Instant,
     start_instant: Instant,
 
@@ -631,6 +689,7 @@ impl FanApp {
             prev_brightness: light_cfg.brightness,
             color_slot: 0,
             hsv_slots,
+            custom_presets: load_custom_presets_from(&user_presets_path()),
             last_light_send: Instant::now() - Duration::from_secs(1),
             start_instant: Instant::now(),
             openrgb_handle: None,
@@ -916,18 +975,26 @@ impl FanApp {
         minimized: bool,
         pal: theme::Palette,
     ) -> f32 {
+        let time_sec = self.start_instant.elapsed().as_secs_f64();
         let primary_col = egui::Color32::from_rgb(
             self.light_cfg.primary[0],
             self.light_cfg.primary[1],
             self.light_cfg.primary[2],
         );
-        let indicator = if self.light_cfg.effect == LightEffect::Off {
-            pal.faint
-        } else {
-            primary_col
+        let indicator = match self.light_cfg.effect {
+            LightEffect::Off => pal.faint,
+            LightEffect::DefaultBlue => {
+                let [r, g, b] = lighting::DEFAULT_BLUE_RGB;
+                egui::Color32::from_rgb(r, g, b)
+            }
+            LightEffect::Spectrum => {
+                let [r, g, b] = widgets::hsv_to_rgb(((time_sec * 48.0) as f32) % 360.0, 1.0, 1.0);
+                egui::Color32::from_rgb(r, g, b)
+            }
+            _ => primary_col,
         };
 
-        // Tier 1: Full-width 5+5 lighting grid (row 1: 4 effects + BIOS master switch, row 2: 5 effects)
+        // Tier 1: Full-width 4+4 lighting grid (row 1: BIOS master switch + 3 effects, row 2: 4 effects)
         let hero_resp = theme::card_frame_compact(pal).show(ui, |ui| {
             fill_card_width(ui);
             ui.spacing_mut().item_spacing.y = 5.0;
@@ -948,10 +1015,10 @@ impl FanApp {
                 None => ("无接口", false, false),
             };
             let mut picked_idx = None;
-            let row1_cur = (cur < 4).then_some(cur);
+            let row1_cur = (cur < 3).then_some(cur);
             let (p1, toggle_hit) = widgets::effect_mode_bar(
                 ui,
-                &labels[..4],
+                &labels[..3],
                 row1_cur,
                 0,
                 indicator,
@@ -968,18 +1035,18 @@ impl FanApp {
                         .send(BatteryCmd::SetKbdIllumination(!on));
                 }
             }
-            let row2_cur = (cur >= 4).then_some(cur - 4);
+            let row2_cur = (cur >= 3).then_some(cur - 3);
             let (p2, _) = widgets::effect_mode_bar(
                 ui,
-                &labels[4..],
+                &labels[3..],
                 row2_cur,
-                4,
+                3,
                 indicator,
                 None,
                 pal,
             );
             if let Some(i) = p2 {
-                picked_idx = Some(4 + i);
+                picked_idx = Some(3 + i);
             }
             if let Some(idx) = picked_idx {
                 let picked = all[idx];
@@ -1002,7 +1069,6 @@ impl FanApp {
         }
         let mut left_bot = 0.0f32;
         let mut right_bot = 0.0f32;
-        let time_sec = self.start_instant.elapsed().as_secs_f64();
 
         ui.columns(2, |cols| {
             // Left: Color picker card
@@ -1057,7 +1123,7 @@ impl FanApp {
                 let (mut h, mut s, mut v) = self.hsv_slots[self.color_slot];
                 let w = ui.available_width();
                 let (sv_chg, sv_rel) =
-                    widgets::hsv_sv_picker(ui, w, 112.0, h, &mut s, &mut v, pal);
+                    widgets::hsv_sv_picker(ui, w, 124.0, h, &mut s, &mut v, pal);
                 let (h_chg, h_rel) = widgets::hsv_hue_slider(ui, w, 14.0, &mut h, pal);
                 if sv_chg || h_chg {
                     self.hsv_slots[self.color_slot] = (h, s, v);
@@ -1067,9 +1133,14 @@ impl FanApp {
                     } else {
                         self.light_cfg.secondary = rgb;
                     }
-                    if self.light_cfg.effect == LightEffect::Off {
+                    if matches!(
+                        self.light_cfg.effect,
+                        LightEffect::Off | LightEffect::DefaultBlue | LightEffect::Spectrum
+                    ) {
+                        if self.light_cfg.effect == LightEffect::Off {
+                            self.light_cfg.brightness = self.prev_brightness.max(20);
+                        }
                         self.light_cfg.effect = LightEffect::Solid;
-                        self.light_cfg.brightness = self.prev_brightness.max(20);
                     }
                     self.send_light_throttled();
                 }
@@ -1165,7 +1236,7 @@ impl FanApp {
                 widgets::keyboard_preview(
                     ui,
                     w,
-                    112.0,
+                    100.0,
                     self.light_cfg.effect,
                     self.light_cfg.primary,
                     self.light_cfg.secondary,
@@ -1176,7 +1247,7 @@ impl FanApp {
                     pal,
                 );
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 let cur_rgb = if self.color_slot == 0 {
                     self.light_cfg.primary
                 } else {
@@ -1191,12 +1262,87 @@ impl FanApp {
                         self.light_cfg.secondary = rgb;
                     }
                     self.hsv_slots[self.color_slot] = widgets::rgb_to_hsv(rgb);
-                    if self.light_cfg.effect == LightEffect::Off {
+                    if matches!(
+                        self.light_cfg.effect,
+                        LightEffect::Off | LightEffect::DefaultBlue | LightEffect::Spectrum
+                    ) {
+                        if self.light_cfg.effect == LightEffect::Off {
+                            self.light_cfg.brightness = self.prev_brightness.max(20);
+                        }
                         self.light_cfg.effect = LightEffect::Solid;
-                        self.light_cfg.brightness = self.prev_brightness.max(20);
                     }
                     self.send_light_now();
                     self.set_status(format!("已应用 {name}"), StatusTone::GMode);
+                }
+                if let Some(act) = widgets::custom_preset_color_row(
+                    ui,
+                    &self.custom_presets,
+                    MAX_CUSTOM_PRESETS,
+                    cur_rgb,
+                    pal,
+                ) {
+                    match act {
+                        widgets::CustomPresetAction::Apply(rgb) => {
+                            if self.color_slot == 0 {
+                                self.light_cfg.primary = rgb;
+                            } else {
+                                self.light_cfg.secondary = rgb;
+                            }
+                            self.hsv_slots[self.color_slot] = widgets::rgb_to_hsv(rgb);
+                            if matches!(
+                                self.light_cfg.effect,
+                                LightEffect::Off | LightEffect::DefaultBlue | LightEffect::Spectrum
+                            ) {
+                                if self.light_cfg.effect == LightEffect::Off {
+                                    self.light_cfg.brightness = self.prev_brightness.max(20);
+                                }
+                                self.light_cfg.effect = LightEffect::Solid;
+                            }
+                            self.send_light_now();
+                            self.set_status(
+                                format!("已应用预设 #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                                StatusTone::GMode,
+                            );
+                        }
+                        widgets::CustomPresetAction::Add => {
+                            match add_custom_preset(&mut self.custom_presets, cur_rgb) {
+                                Ok(()) => {
+                                    match save_custom_presets_to(
+                                        &user_presets_path(),
+                                        &self.custom_presets,
+                                    ) {
+                                        Ok(()) => self.set_status(
+                                            format!(
+                                                "已保存预设 #{:02X}{:02X}{:02X}",
+                                                cur_rgb[0], cur_rgb[1], cur_rgb[2]
+                                            ),
+                                            StatusTone::Accent,
+                                        ),
+                                        Err(e) => self.set_status(e, StatusTone::Warn),
+                                    }
+                                }
+                                Err(msg) => self.set_status(msg, StatusTone::Normal),
+                            }
+                        }
+                        widgets::CustomPresetAction::Delete(idx, rgb) => {
+                            if idx < self.custom_presets.len() {
+                                self.custom_presets.remove(idx);
+                                match save_custom_presets_to(
+                                    &user_presets_path(),
+                                    &self.custom_presets,
+                                ) {
+                                    Ok(()) => self.set_status(
+                                        format!(
+                                            "已删除预设 #{:02X}{:02X}{:02X}",
+                                            rgb[0], rgb[1], rgb[2]
+                                        ),
+                                        StatusTone::Normal,
+                                    ),
+                                    Err(e) => self.set_status(e, StatusTone::Warn),
+                                }
+                            }
+                        }
+                    }
                 }
             });
             theme::draw_card_top_highlight(cols[1].painter(), rr.response.rect, pal);
@@ -2406,5 +2552,31 @@ mod layout_tests {
     fn tcc_presets_evenly_spaced() {
         assert_eq!(tcc_presets(100, 15), vec![85, 90, 95, 100]);
         assert_eq!(tcc_presets(100, 0), vec![100]);
+    }
+
+    #[test]
+    fn custom_color_presets_roundtrip_and_dedup() {
+        let path = std::env::temp_dir().join("gbox_test_presets.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut colors = Vec::new();
+        assert!(add_custom_preset(&mut colors, [1, 2, 3]).is_ok());
+        assert!(add_custom_preset(&mut colors, [1, 2, 3]).is_err()); // dedup
+        for i in 1..MAX_CUSTOM_PRESETS {
+            assert!(add_custom_preset(&mut colors, [i as u8, 20, 30]).is_ok());
+        }
+        assert!(add_custom_preset(&mut colors, [200, 200, 200]).is_err()); // cap = 8
+        assert_eq!(colors.len(), MAX_CUSTOM_PRESETS);
+
+        save_custom_presets_to(&path, &colors).expect("save presets");
+        let loaded = load_custom_presets_from(&path);
+        assert_eq!(loaded, colors);
+
+        let mut trimmed = loaded;
+        trimmed.remove(0);
+        save_custom_presets_to(&path, &trimmed).expect("save after delete");
+        assert_eq!(load_custom_presets_from(&path), trimmed);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
